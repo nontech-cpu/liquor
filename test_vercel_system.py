@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import api.webhook as webhook_mod
+import app as flask_app_mod
+import lib.webhook_handler as webhook_mod
 from lib.brand_matcher import parse_and_match_lines
 from lib.iems_sync import export_pricelist_excel_bytes, fetch_iems_items
 from lib.pdf_reportlab import compute_totals, format_inr, generate_pdf_bytes, number_to_words_inr
@@ -114,7 +115,7 @@ def run_tests():
          patch.object(webhook_mod.tg, "edit_message_text", fake_edit_msg), \
          patch.object(webhook_mod.tg, "answer_callback_query", fake_answer_cb), \
          patch.object(webhook_mod.tg, "send_document", fake_send_doc), \
-         patch("api.webhook.log_order_to_sheet", fake_log_sheet):
+         patch("lib.webhook_handler.log_order_to_sheet", fake_log_sheet):
 
         # Unauthorized user blocked
         webhook_mod.process_telegram_update({"message": {"from": {"id": 9999}, "chat": {"id": 9999}, "text": "/new"}})
@@ -168,7 +169,13 @@ def run_tests():
         assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN-")
         assert len(sheet_calls) == 1 and sheet_calls[0][0]["billed_to"] == "Anheuser Busch InBev India Limited"
         assert "Google Sheet auto-created" in sent_docs[0][3]
-    print("[PASS] Full Telegram Webhook + Whitelist + Confirmation + PDF + Google Sheet flow verified!")
+    # 6. Verify Flask app.py routes for Vercel
+    client = flask_app_mod.app.test_client()
+    r1 = client.get("/")
+    assert r1.status_code == 200 and r1.get_json()["ok"] is True
+    r2 = client.get("/api/webhook")
+    assert r2.status_code == 200 and r2.get_json()["ok"] is True
+    print("[PASS] Flask app.py root & /api/webhook routes verified!")
 
 
 if __name__ == "__main__":

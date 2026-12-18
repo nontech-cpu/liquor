@@ -28,7 +28,7 @@ if not env_file.exists() and (ROOT.parent / ".env").exists():
     env_file = ROOT.parent / ".env"
 load_dotenv(env_file)
 
-from api.webhook import get_allowed_user_ids, process_telegram_update
+from lib.webhook_handler import get_allowed_user_ids, process_telegram_update
 
 
 def main() -> None:
