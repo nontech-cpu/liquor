@@ -1,0 +1,18 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["bom1"],
+  "functions": {
+    "api/webhook.py": {
+      "maxDuration": 30
+    },
+    "api/cron_sync.py": {
+      "maxDuration": 30
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/cron_sync",
+      "schedule": "0 4 * * 1"
+    }
+  ]
+}

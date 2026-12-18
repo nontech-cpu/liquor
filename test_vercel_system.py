@@ -1,0 +1,175 @@
+"""
+Comprehensive End-to-End Automated Test Suite for `liqupr_vercel`.
+Tests:
+1. Seeded catalog + live Rajasthan IEMS HTTPS verification using bundled CA chain
+2. Deterministic brand/pack/qty matching
+3. Pure-Python ReportLab Design #3 PDF generation + 1-page A4 & visual PNG render
+4. Stateless Vercel webhook handler flow (whitelist rejection, /new -> confirmation -> edit -> confirm PDF + Sheet payload)
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pymupdf
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import api.webhook as webhook_mod
+from lib.brand_matcher import parse_and_match_lines
+from lib.iems_sync import export_pricelist_excel_bytes, fetch_iems_items
+from lib.pdf_reportlab import compute_totals, format_inr, generate_pdf_bytes, number_to_words_inr
+from lib.storage import get_pricelist
+
+
+def run_tests():
+    os.environ["ALLOWED_USER_IDS"] = "1001,2002"
+    os.environ["GOOGLE_SHEET_WEBHOOK_URL"] = "https://mock.sheets/exec"
+    os.environ["SHEETS_WEBHOOK_SECRET"] = "testsec"
+
+    # 1. Seeded catalog & live govt HTTPS check
+    catalog = get_pricelist()
+    assert catalog["total_items"] >= 2000, catalog["total_items"]
+    print(f"[PASS] Redis seed catalog loaded: {catalog['total_items']} items")
+
+    live_items = fetch_iems_items()
+    assert len(live_items) >= 2000, len(live_items)
+    print(f"[PASS] Live Rajasthan IEMS HTTPS verified with bundled CA chain: {len(live_items)} items")
+
+    # 2. Brand matching & math
+    parsed = parse_and_match_lines(
+        "Budweiser Premium International Beer 330ml 960\n"
+        "Corona Extra Super Premium Beer 330ml 1080\n"
+        "Hoegaarden Belgian Blanche 330ml 360",
+        catalog["items"],
+    )
+    assert len(parsed) == 3 and all(p["status"] == "matched" for p in parsed)
+    draft = {
+        "doc_title": "QUOTATION",
+        "doc_no": "QTN-2026-001",
+        "billed_to": "Anheuser Busch InBev India Limited",
+        "event_name": "JAIGARH HERITAGE FESTIVAL",
+        "event_venue": "JAIPUR",
+        "event_date": "18-Dec-2026",
+        "items": [
+            {**parsed[0]["selected"], "quantity": 960},
+            {**parsed[1]["selected"], "quantity": 1080},
+            {**parsed[2]["selected"], "quantity": 360},
+        ],
+        "discount": 64800.0,
+        "transportation": 0.0,
+        "marketing_cost": 0.0,
+    }
+    totals = compute_totals(draft)
+    assert totals["total"] == 367200.0
+    assert number_to_words_inr(int(totals["total"])) == "Three Lakh Sixty Seven Thousand Two Hundred Rupees Only"
+    print(f"[PASS] Matching & math verified: {format_inr(totals['total'])}")
+
+    # 3. ReportLab Design #3 PDF generation + visual PNG check
+    pdf_bytes = generate_pdf_bytes(draft)
+    scratch = Path(r"C:\Users\neera\.gemini\antigravity\brain\0be49489-0c9b-450f-bd74-b856ed305d8e\scratch")
+    out_pdf = scratch / "test_vercel_reportlab_design3.pdf"
+    out_png = scratch / "test_vercel_reportlab_design3.png"
+    out_pdf.write_bytes(pdf_bytes)
+    doc = pymupdf.open(out_pdf)
+    assert len(doc) == 1, f"Expected 1 page, got {len(doc)}"
+    doc[0].get_pixmap(dpi=145).save(out_png)
+    print(f"[PASS] ReportLab Design #3 1-page PDF generated ({len(pdf_bytes)} bytes) -> {out_png}")
+
+    # 4. Excel export check
+    xlsx_bytes = export_pricelist_excel_bytes()
+    assert len(xlsx_bytes) > 10000
+    print(f"[PASS] In-memory /exportexcel generated ({len(xlsx_bytes)} bytes)")
+
+    # 5. Simulated Telegram Webhook flow + Google Sheet bridge payload verification
+    sent_msgs = []
+    sent_docs = []
+    sheet_calls = []
+
+    def fake_send_msg(chat_id, text, reply_markup=None, parse_mode="Markdown"):
+        sent_msgs.append((chat_id, text, reply_markup))
+        return {"ok": True}
+
+    def fake_edit_msg(chat_id, msg_id, text, reply_markup=None, parse_mode="Markdown"):
+        sent_msgs.append((chat_id, text, reply_markup))
+        return {"ok": True}
+
+    def fake_answer_cb(cb_id, text=None, show_alert=False):
+        return {"ok": True}
+
+    def fake_send_doc(chat_id, filename, file_bytes, caption="", parse_mode="Markdown", reply_markup=None):
+        sent_docs.append((chat_id, filename, len(file_bytes), caption, reply_markup))
+        return {"ok": True}
+
+    def fake_log_sheet(d, created_by):
+        sheet_calls.append((d, created_by))
+        return {"ok": True, "created_now": True, "sheet_url": "https://docs.google.com/spreadsheets/d/TEST123"}
+
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "edit_message_text", fake_edit_msg), \
+         patch.object(webhook_mod.tg, "answer_callback_query", fake_answer_cb), \
+         patch.object(webhook_mod.tg, "send_document", fake_send_doc), \
+         patch("api.webhook.log_order_to_sheet", fake_log_sheet):
+
+        # Unauthorized user blocked
+        webhook_mod.process_telegram_update({"message": {"from": {"id": 9999}, "chat": {"id": 9999}, "text": "/new"}})
+        assert "Access Denied" in sent_msgs[-1][1]
+
+        # Authorized user creates quotation
+        def msg_u(txt):
+            return {"message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "text": txt}}
+
+        webhook_mod.process_telegram_update(msg_u("/new"))
+        webhook_mod.process_telegram_update(msg_u("Anheuser Busch InBev India Limited"))
+        webhook_mod.process_telegram_update(msg_u("JAIGARH HERITAGE FESTIVAL"))
+        webhook_mod.process_telegram_update(msg_u("JAIPUR"))
+        webhook_mod.process_telegram_update(msg_u("18-Dec-2026"))
+        # Add first item (multi-variant pick)
+        webhook_mod.process_telegram_update(msg_u("1800 750ml 20"))
+        assert "multiple variants" in sent_msgs[-1][1]
+        webhook_mod.process_telegram_update({
+            "callback_query": {
+                "id": "cb_pick",
+                "from": {"id": 1001, "first_name": "Owner"},
+                "message": {"chat": {"id": 1001}, "message_id": 51},
+                "data": "pick:0",
+            }
+        })
+        assert "Added Items (1)" in sent_msgs[-1][1]
+        # Add second item right after without jumping to Discount!
+        webhook_mod.process_telegram_update(msg_u("Budweiser Premium International Beer 330ml 960"))
+        assert "Added Items (2)" in sent_msgs[-1][1]
+        # Click Done Adding Items -> Charges
+        webhook_mod.process_telegram_update({
+            "callback_query": {
+                "id": "cb_done",
+                "from": {"id": 1001, "first_name": "Owner"},
+                "message": {"chat": {"id": 1001}, "message_id": 52},
+                "data": "items:done",
+            }
+        })
+        webhook_mod.process_telegram_update(msg_u("64800, 0, 0"))
+        assert "CONFIRMATION SUMMARY" in sent_msgs[-1][1]
+
+        # Confirm & generate PDF + log to Google Sheet
+        webhook_mod.process_telegram_update({
+            "callback_query": {
+                "id": "cb1",
+                "from": {"id": 1001, "first_name": "Owner"},
+                "message": {"chat": {"id": 1001}, "message_id": 55},
+                "data": "confirm:generate",
+            }
+        })
+        assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN-")
+        assert len(sheet_calls) == 1 and sheet_calls[0][0]["billed_to"] == "Anheuser Busch InBev India Limited"
+        assert "Google Sheet auto-created" in sent_docs[0][3]
+    print("[PASS] Full Telegram Webhook + Whitelist + Confirmation + PDF + Google Sheet flow verified!")
+
+
+if __name__ == "__main__":
+    run_tests()

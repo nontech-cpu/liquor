@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.vercel/
+local_orders_preview.xlsx
+generated_pdfs/
+*.tmp
