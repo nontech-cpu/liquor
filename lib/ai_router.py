@@ -11,6 +11,7 @@ Industrial-level optimization:
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -18,14 +19,17 @@ from typing import Any
 
 import httpx
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
 MAX_VOICE_SECONDS = int(os.getenv("MAX_VOICE_SECONDS", "90") or "90")
 MAX_VOICE_BYTES = 2 * 1024 * 1024  # 2 MB cap
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest")
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
-GROQ_CHAT_MODELS = ("openai/gpt-oss-20b", "qwen/qwen3-32b")
+GROQ_CHAT_MODELS = ("qwen/qwen3.8-27b", "openai/gpt-oss-20b")
 
 _SYSTEM_PROMPT = (
     "You are a strict JSON extractor for SWAROOP SINGH BHATI liquor quotations (Jaipur, India).\n"
@@ -109,7 +113,10 @@ def compact_context(draft: dict[str, Any] | None, history: list[dict[str, str]] 
         if float(d.get(ck) or 0) > 0:
             snap[ck] = d[ck]
 
-    ctx: dict[str, Any] = {"state": snap}
+    ctx: dict[str, Any] = {
+        "today": datetime.now(IST).strftime("%d-%b-%Y"),
+        "state": snap,
+    }
     if history:
         ctx["recent"] = [
             {"u": str(h.get("u", ""))[:120], "b": str(h.get("b", ""))[:120]}
@@ -164,19 +171,32 @@ def _call_gemini(
             "maxOutputTokens": 320,
             "responseMimeType": "application/json",
             "responseSchema": _GEMINI_SCHEMA,
-            "thinkingConfig": {"thinkingBudget": 0},
+            "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }
-    with _http_client(25.0) as c:
-        resp = c.post(f"{GEMINI_URL}?key={api_key}", json=payload)
-        resp.raise_for_status()
-        body = resp.json()
-
-    candidates = body.get("candidates") or []
-    if not candidates:
-        raise RuntimeError("Gemini returned empty candidates")
-    raw_txt = candidates[0]["content"]["parts"][0]["text"]
-    return _parse_json_safe(raw_txt)
+    last_err: Exception | None = None
+    with _http_client(22.0) as c:
+        for model in GEMINI_MODELS:
+            try:
+                resp = c.post(f"{GEMINI_BASE_URL}/{model}:generateContent?key={api_key}", json=payload)
+                if resp.status_code in (400, 404, 503):
+                    last_err = RuntimeError(f"{model}: {resp.status_code} {resp.text[:160]}")
+                    continue
+                resp.raise_for_status()
+                body = resp.json()
+                candidates = body.get("candidates") or []
+                if not candidates:
+                    raise RuntimeError(f"{model}: empty candidates")
+                out_parts = candidates[0]["content"]["parts"]
+                text_parts = [p["text"] for p in out_parts if "text" in p and not p.get("thought")]
+                if not text_parts:
+                    raise RuntimeError(f"{model}: no text part")
+                return _parse_json_safe(text_parts[-1])
+            except Exception as exc:
+                last_err = exc
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    raise
+    raise RuntimeError(f"Gemini extraction failed: {last_err}")
 
 
 def _transcribe_groq_whisper(api_key: str, audio_bytes: bytes, filename: str = "voice.ogg") -> str:
@@ -217,7 +237,7 @@ def _call_groq_extract(api_key: str, context_json: str, text: str) -> dict[str, 
                     json={
                         "model": model,
                         "temperature": 0.0,
-                        "max_tokens": 300,
+                        "max_tokens": 450,
                         "response_format": {"type": "json_object"},
                         "messages": [
                             {"role": "system", "content": _SYSTEM_PROMPT},
