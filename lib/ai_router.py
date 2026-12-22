@@ -42,6 +42,7 @@ _STATE_AWAITING_MAP = {
     "ASK_CHARGES": "charges",
     "WAIT_PICK": "pick_variant",
     "WAIT_MANUAL_SEARCH": "items",
+    "COMPLETED": "completed_revision",
 }
 
 _SYSTEM_PROMPT = (
@@ -49,13 +50,14 @@ _SYSTEM_PROMPT = (
     "RULES:\n"
     "1. Languages: ONLY Hindi/Hinglish and English. Other languages or off-topic talk -> intent='out_of_scope'.\n"
     "2. Domain: Only client/event details, liquor brands/pack ml/qty, discount (flat INR or %), transport/marketing charges, quotation/invoice type, price lookup, sheet/PDF.\n"
-    "3. Delta-only & zero hallucination: Return ONLY fields explicitly set/changed in THIS message; keep ALL unchanged `state` fields as null. Preserve exact names/cities/dates from MSG/transcript.\n"
-    "4. If `CTX.awaiting` is set (e.g. 'event_date', 'billed_to', 'event_venue', 'charges') and user gives a short reply (e.g. '1st Jan 2027', 'Jaipur', '5000'), map it to that awaited field with intent='quotation_update'.\n"
-    "5. Brands hint: Lions Pride, Blenders Pride, Royal Stag, McDowells, Old Monk, 100 Pipers, Budweiser, Corona, Hoegaarden, 1800 Tequila, Absolut, Jack Daniels, Magic Moments, Signature, Black Dog, Bacardi, Kingfisher.\n"
-    "6. Keep `reply` <= 1-2 short Hindi/English lines. Never invent MRPs. Output ONLY valid JSON:\n"
-    "intent ('quotation_update'|'search'|'confirm_pdf'|'cancel'|'out_of_scope'|'clarify'), "
-    "transcript (str|null), doc_title ('QUOTATION'|'INVOICE'|null), billed_to (str|null), event_name (str|null), "
-    "event_venue (str|null), event_date (str|null, prefer DD-MMM-YYYY), "
+    "3. Delta-only & zero hallucination: Return ONLY fields explicitly set/changed in THIS message; keep ALL unchanged `state` fields as null. For replacements ('30,000 instead of 20,000' / '20,000 ko 30,000 karo'), output the NEW value (30000). Preserve exact names/cities/dates from MSG.\n"
+    "4. Compound edit+generate: Apply BOTH edits AND set confirm_and_generate=true if user also asks to generate/make/re-issue quotation PDF (e.g. 'discount 30000 karo aur wapis generate karo' -> intent='quotation_update', discount=30000, confirm_and_generate=true). Only use intent='new_quotation' if user explicitly asks to start a brand-new/fresh quotation.\n"
+    "5. If `CTX.awaiting` is set (e.g. 'event_date', 'billed_to', 'charges') and user gives a short reply (e.g. '1st Jan 2027', 'Jaipur', '5000'), map it to that awaited field with intent='quotation_update'.\n"
+    "6. Brands hint: Lions Pride, Blenders Pride, Royal Stag, McDowells, Old Monk, 100 Pipers, Budweiser, Corona, Hoegaarden, 1800 Tequila, Absolut, Jack Daniels, Magic Moments, Signature, Black Dog, Bacardi, Kingfisher.\n"
+    "7. Keep `reply` <= 1-2 short Hindi/English lines. Never invent MRPs. Output ONLY valid JSON:\n"
+    "intent ('quotation_update'|'search'|'confirm_pdf'|'new_quotation'|'cancel'|'out_of_scope'|'clarify'), "
+    "confirm_and_generate (bool), transcript (str|null), doc_title ('QUOTATION'|'INVOICE'|null), billed_to (str|null), event_name (str|null), "
+    "event_venue (str|null), event_date (str|null, format DD-MMM-YYYY), "
     "items_add ([{query:str, pack_ml:int|null, quantity:int}]), "
     "items_update_qty ([{query:str, quantity:int}]), items_remove ([str]), "
     "discount (number|null), discount_percent (number|null), transportation (number|null), marketing_cost (number|null), "
@@ -65,7 +67,8 @@ _SYSTEM_PROMPT = (
 _GEMINI_SCHEMA = {
     "type": "OBJECT",
     "properties": {
-        "intent": {"type": "STRING", "enum": ["quotation_update", "search", "confirm_pdf", "cancel", "out_of_scope", "clarify"]},
+        "intent": {"type": "STRING", "enum": ["quotation_update", "search", "confirm_pdf", "new_quotation", "cancel", "out_of_scope", "clarify"]},
+        "confirm_and_generate": {"type": "BOOLEAN"},
         "transcript": {"type": "STRING", "nullable": True},
         "doc_title": {"type": "STRING", "nullable": True},
         "billed_to": {"type": "STRING", "nullable": True},
@@ -176,6 +179,7 @@ def _parse_json_safe(raw: str) -> dict[str, Any]:
     data.setdefault("items_update_qty", [])
     data.setdefault("items_remove", [])
     data.setdefault("intent", "clarify")
+    data["confirm_and_generate"] = bool(data.get("confirm_and_generate") or data["intent"] == "confirm_pdf")
     return data
 
 
@@ -236,9 +240,9 @@ def _call_gemini(
 
 def _transcribe_groq_whisper(api_key: str, audio_bytes: bytes, filename: str = "voice.ogg") -> str:
     prompt_hint = (
-        "Hindi and English liquor quotation. Brands: Lions Pride, Blenders Pride, Royal Stag, McDowells, "
-        "Old Monk, 100 Pipers, Budweiser, Corona, Hoegaarden, 1800 Tequila, Absolut, Jack Daniels, "
-        "Magic Moments, Signature, Antiquity, Black Dog, Bacardi, Kingfisher, ml, nip, pint, quart, discount, percent."
+        "Quotation mein discount 30,000 update karo, client Rajesh Kumar, location Jodhpur, event date 1st January 2027, "
+        "aur wapis PDF generate aur Google Sheet update karo. Brands: Lions Pride, Blenders Pride, Royal Stag, McDowells, "
+        "Old Monk, 100 Pipers, Budweiser, Corona, Hoegaarden, 1800 Tequila, Absolut, Jack Daniels, Black Dog, Kingfisher, 750ml, 330ml, percent."
     )
     last_err: Exception | None = None
     with _http_client(25.0) as c:
@@ -309,8 +313,14 @@ _CMD_WORDS = {
 }
 
 
+_MONTH_PATTERN = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+
+
 def normalize_date_str(raw: str | None) -> str | None:
-    """Normalizes ISO or common human dates into consistent `DD-MMM-YYYY` format."""
+    """Normalizes ISO, ordinal, dot-separated ('1. January 2027'), and slash dates into `DD-MMM-YYYY`."""
     s = (raw or "").strip()
     if not s:
         return None
@@ -319,8 +329,12 @@ def normalize_date_str(raw: str | None) -> str | None:
             return datetime.strptime(s, "%Y-%m-%d").strftime("%d-%b-%Y")
         except ValueError:
             pass
-    cleaned = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", s, flags=re.IGNORECASE).strip()
-    for fmt in ("%d %b %Y", "%d %B %Y", "%d-%b-%Y", "%d-%B-%Y", "%d/%m/%Y", "%d-%m-%Y"):
+    # Handle ordinals and periods: "1st Jan 2027", "1. January 2027", "01, Jan 2027"
+    cleaned = re.sub(r"\b(\d{1,2})(?:st|nd|rd|th|\.|,)+\s*", r"\1 ", s, flags=re.IGNORECASE)
+    cleaned = cleaned.replace(",", " ")
+    cleaned = re.sub(r"\bsept\b", "Sep", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-/")
+    for fmt in ("%d %b %Y", "%d %B %Y", "%d-%b-%Y", "%d-%B-%Y", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d %m %Y"):
         try:
             return datetime.strptime(cleaned, fmt).strftime("%d-%b-%Y")
         except ValueError:
@@ -328,9 +342,47 @@ def normalize_date_str(raw: str | None) -> str | None:
     return s
 
 
+def extract_explicit_date(text: str | None) -> str | None:
+    """Extracts an unambiguous date directly from user text/transcript so LLM cannot invent day/month."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    low = t.lower()
+    if re.search(r"\b(?:today|aaj)\b", low):
+        return datetime.now(IST).strftime("%d-%b-%Y")
+    if re.search(r"\b(?:tomorrow|kal)\b", low):
+        return (datetime.now(IST) + timedelta(days=1)).strftime("%d-%b-%Y")
+
+    m_named = re.search(
+        rf"\b(\d{{1,2}})(?:st|nd|rd|th|\.)?\s+(?:of\s+)?({_MONTH_PATTERN})(?:\s*,?\s*(\d{{4}}))?\b",
+        t,
+        re.IGNORECASE,
+    )
+    if m_named:
+        day = int(m_named.group(1))
+        mon = m_named.group(2)
+        yr = m_named.group(3) or str(datetime.now(IST).year)
+        cand = normalize_date_str(f"{day} {mon} {yr}")
+        if cand and re.fullmatch(r"\d{2}-[A-Za-z]{3}-\d{4}", cand):
+            return cand
+
+    m_num = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", t)
+    if m_num:
+        cand = normalize_date_str(m_num.group(0))
+        if cand and re.fullmatch(r"\d{2}-[A-Za-z]{3}-\d{4}", cand):
+            return cand
+
+    m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", t)
+    if m_iso:
+        cand = normalize_date_str(m_iso.group(0))
+        if cand and re.fullmatch(r"\d{2}-[A-Za-z]{3}-\d{4}", cand):
+            return cand
+    return None
+
+
 def _reconcile_with_transcript(data: dict[str, Any], transcript: str) -> dict[str, Any]:
     """
-    Deterministic post-parse guard against LLM field drops and phonetic spelling drift.
+    Deterministic post-parse guard against LLM field drops, hallucinated dates, and spelling drift.
     Never calls any LLM.
     """
     t = (transcript or "").strip()
@@ -350,10 +402,10 @@ def _reconcile_with_transcript(data: dict[str, Any], transcript: str) -> dict[st
                 data["intent"] = "quotation_update"
         else:
             m_flat = re.search(
-                r"(?:discount|disc)\s*(?:to|of|is|=|:|ko)?\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:%|percent))",
+                r"(?:discount|disc)\s*(?:ko|to|of|is|=|:|update\s*karo|karo)?\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:%|percent))",
                 t,
                 re.IGNORECASE,
-            ) or re.search(r"(?:₹|rs\.?)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:ka\s*)?discount", t, re.IGNORECASE)
+            ) or re.search(r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:ka\s*)?discount", t, re.IGNORECASE)
             if m_flat:
                 val = (m_flat.group(1) or "").replace(",", "")
                 if val:
@@ -401,9 +453,25 @@ def _reconcile_with_transcript(data: dict[str, Any], transcript: str) -> dict[st
         if changed:
             data[fld] = " ".join(fixed_words)
 
-    # 4. Normalize event_date formatting consistently
-    if isinstance(data.get("event_date"), str) and data["event_date"].strip():
+    # 4. Transcript date takes precedence over hallucinated LLM day/month
+    explicit_dt = extract_explicit_date(t)
+    if explicit_dt:
+        data["event_date"] = explicit_dt
+        if data.get("intent") == "clarify":
+            data["intent"] = "quotation_update"
+    elif isinstance(data.get("event_date"), str) and data["event_date"].strip():
         data["event_date"] = normalize_date_str(data["event_date"])
+
+    # 5. Detect compound confirm/regenerate request if spoken explicitly ("wapis generate karo" / "pdf banao")
+    if not data.get("confirm_and_generate"):
+        if re.search(
+            r"(?:wapis|again|dubara|phir\s*se)?\s*(?:quotation|invoice|pdf)\s*(?:generate|banao|nikalo|bhejo)"
+            r"|(?:generate|banao|confirm)\s*(?:karo|kardo|kar\s*do)?\s*(?:quotation|invoice|pdf)?\s*(?:wapis|again)?",
+            t,
+            re.IGNORECASE,
+        ) and re.search(r"\b(?:generate|banao|nikalo|bhejo|confirm|wapis|genrate)\b", t, re.IGNORECASE):
+            if not re.search(r"\b(?:mat|nahi|don't|dont)\b", t, re.IGNORECASE):
+                data["confirm_and_generate"] = True
 
     return data
 

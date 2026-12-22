@@ -90,14 +90,24 @@ def _recalc_percent_discount(draft: dict[str, Any]) -> None:
         draft["discount"] = round(gross * pct / 100.0, 2)
 
 
+_NL_OVERRIDE_RE = re.compile(
+    r"\b(discount|transport|transportation|marketing|percent|update|change|remove|hata|hatao|"
+    r"delete|kar\s*do|karo|laga|lagao|pdf|banao|generate|genrate|confirm|cancel|invoice|wapis)\b|%",
+    re.IGNORECASE,
+)
+
+
 def _nl_text_override(text: str) -> bool:
-    """Detects natural-language charge/edit commands inside step-by-step item entry."""
-    return bool(re.search(
-        r"\b(discount|transport|transportation|marketing|percent|client|billed|venue|date|event|"
-        r"remove|hata|hatao|delete|change|update|kar\s*do|laga|lagao|pdf|banao|confirm|cancel|invoice)\b|%",
-        text or "",
-        re.IGNORECASE,
-    ))
+    """Detects natural-language command/edit sentences during step-by-step prompts."""
+    return bool(_NL_OVERRIDE_RE.search(text or ""))
+
+
+def _next_revision_doc_no(doc_no: str) -> str:
+    s = str(doc_no or "").strip()
+    m = re.fullmatch(r"^(.*)-R(\d+)$", s)
+    if m:
+        return f"{m.group(1)}-R{int(m.group(2)) + 1}"
+    return f"{s}-R1" if s else ""
 
 
 def _record_turn(sess: dict[str, Any], user_msg: str, bot_msg: str) -> None:
@@ -363,10 +373,13 @@ def _send_cart_and_continue(chat_id: int, user_id: int, sess: dict[str, Any], he
     tg.send_message(chat_id, "\n".join(lines), reply_markup=kb)
 
 
-def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[str, Any]) -> None:
+def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[str, Any], user: dict[str, Any] | None = None) -> None:
     draft = sess["draft"]
     pending = draft.get("pending_matches", [])
     if not pending:
+        if draft.pop("queued_confirm_generate", False) and user is not None and not _next_missing_field(draft):
+            _execute_pdf_and_sheet(chat_id, user_id, user, draft)
+            return
         if draft.get("asked_charges"):
             sess["state"] = "CONFIRM"
             save_user_session(user_id, sess)
@@ -439,7 +452,9 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
     else:
         tg.send_message(chat_id, "⏳ Design #3 PDF generate aur Google Sheet update ho rahi hai...", parse_mode="")
 
-    if not draft.get("doc_no"):
+    if draft.pop("_is_revision", False) and draft.get("doc_no"):
+        draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
+    elif not draft.get("doc_no"):
         draft["doc_no"] = next_doc_no(str(draft.get("doc_title") or "QUOTATION"))
 
     pdf_bytes = generate_pdf_bytes(draft)
@@ -450,20 +465,25 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
     created_by = f"{user.get('first_name', '')} ({user_id})".strip()
 
     sheet_status = ""
-    sheet_btn = None
+    kb_rows: list[list[dict[str, str]]] = []
     try:
         sres = log_order_to_sheet(draft, created_by=created_by)
         if sres.get("ok") and sres.get("sheet_url"):
             s_url = sres["sheet_url"]
             tag = "🆕 Google Sheet auto-created & order logged!" if sres.get("created_now") else "📊 Google Sheet updated!"
             sheet_status = f"\n{tag}\n{s_url}"
-            sheet_btn = {"inline_keyboard": [[{"text": "📊 Open Google Sheet", "url": s_url}]]}
+            kb_rows.append([{"text": "📊 Open Google Sheet", "url": s_url}])
         elif sres.get("ok") and sres.get("local_path"):
             sheet_status = "\n📊 Saved to local Sheet (local_orders_preview.xlsx — /sheet bhej kar download karein)"
         elif not sres.get("skipped"):
             sheet_status = f"\n⚠️ Sheet log error: {sres.get('error')}"
     except Exception as exc:
         sheet_status = f"\n⚠️ Sheet log failed: {exc}"
+
+    kb_rows.append([
+        {"text": "✏️ Edit / Revise This", "callback_data": "revise:open"},
+        {"text": "🆕 New Quotation", "callback_data": "revise:new"},
+    ])
 
     tg.send_document(
         chat_id,
@@ -473,12 +493,21 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
             f"✅ {draft['doc_title']} Ready: {draft['doc_no']}\n"
             f"Client: {draft['billed_to']}\n"
             f"Total: {format_inr(totals['total'])}"
-            f"{sheet_status}"
+            f"{sheet_status}\n\n"
+            "💡 Edit karke dubara PDF banana ho toh seedha bol/likh dein (ya New Quotation dabayein)."
         ),
         parse_mode="",
-        reply_markup=sheet_btn,
+        reply_markup={"inline_keyboard": kb_rows},
     )
-    clear_user_session(user_id)
+
+    # Preserve completed quotation in COMPLETED state for instant revisions (never wipe!)
+    draft["pending_matches"] = []
+    draft["queued_confirm_generate"] = False
+    save_user_session(user_id, {
+        "state": "COMPLETED",
+        "draft": draft,
+        "history": [],
+    })
 
 
 def _apply_ai_result(
@@ -516,6 +545,16 @@ def _apply_ai_result(
         tg.send_message(chat_id, f"{heard_line}❌ Current draft cancel ho gaya. Naya shuru karne ke liye `/new` likhein.")
         return
 
+    if intent == "new_quotation":
+        draft = _new_draft()
+        sess["draft"] = draft
+        sess["state"] = None
+        sess["history"] = []
+        cur_state = None
+    elif cur_state == "COMPLETED" and draft.get("doc_no"):
+        draft["_is_revision"] = True
+        sess["state"] = "CONFIRM"
+
     if intent == "search":
         q = str(data.get("search_query") or user_label).strip()
         catalog = get_pricelist()
@@ -533,14 +572,9 @@ def _apply_ai_result(
         tg.send_message(chat_id, reply)
         return
 
-    if intent == "confirm_pdf":
-        if not _next_missing_field(draft) and not draft.get("pending_matches"):
-            _execute_pdf_and_sheet(chat_id, user_id, user, draft)
-        else:
-            _prompt_next_missing_or_confirm(chat_id, user_id, sess, f"{heard_line}Pehle baki details poori karein:")
-        return
+    wants_generate = bool(data.get("confirm_and_generate") or intent == "confirm_pdf")
 
-    # Merge quotation_update / clarify deltas into active draft (only record actual changes)
+    # 1. Apply ALL field, item, and charge updates FIRST (atomic reducer order)
     updates_summary: list[str] = []
     if data.get("doc_title") in {"QUOTATION", "INVOICE"} and data["doc_title"] != draft.get("doc_title"):
         draft["doc_title"] = data["doc_title"]
@@ -580,7 +614,6 @@ def _apply_ai_result(
             updates_summary.append(f"Removed: {rem_q}")
 
     # Add items via deterministic RSBCL matcher (0 AI tokens for catalog!)
-    # Reset stale pending_matches so abandoned pick prompts never repeat on a fresh command.
     catalog = get_pricelist()
     cat_items = catalog.get("items", [])
     ambiguous: list[dict[str, Any]] = []
@@ -648,9 +681,8 @@ def _apply_ai_result(
     _apply_awaited_state_fallback(cur_state, draft, user_label, data, updates_summary)
 
     draft["pending_matches"] = ambiguous
-    save_user_session(user_id, sess)
-
     if ambiguous:
+        draft["queued_confirm_generate"] = wants_generate
         _record_turn(sess, user_label, "Pick variant")
         save_user_session(user_id, sess)
         if heard_line or updates_summary:
@@ -658,7 +690,26 @@ def _apply_ai_result(
             if updates_summary:
                 note_parts.append(f"✅ *Updated:* {', '.join(updates_summary[:5])}")
             tg.send_message(chat_id, "\n".join(note_parts))
-        _process_next_ambiguous_or_confirm(chat_id, user_id, sess)
+        _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+        return
+
+    # 2. Compound edit + generate PDF flow
+    if wants_generate:
+        if not _next_missing_field(draft):
+            if heard_line or updates_summary:
+                upd = f"✅ *Updated:* {', '.join(updates_summary[:5])}" if updates_summary else ""
+                msg_note = f"{heard_line}{upd}".strip()
+                if msg_note:
+                    tg.send_message(chat_id, msg_note)
+            _execute_pdf_and_sheet(chat_id, user_id, user, draft)
+            return
+        _prompt_next_missing_or_confirm(
+            chat_id,
+            user_id,
+            sess,
+            summary_prefix=f"{heard_line}Pehle baki details poori karein:",
+            history_user_msg=user_label,
+        )
         return
 
     if intent == "clarify" and data.get("reply") and not updates_summary:
@@ -870,7 +921,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
     # Non-command text -> Tier-0 wizard if inside step-by-step flow, else Tier-1 AI router
     sess = get_user_session(user_id)
     state = sess.get("state")
-    if not state or state == "CONFIRM":
+    if not state or state in {"CONFIRM", "COMPLETED"}:
         if is_obvious_off_topic(text):
             tg.send_message(chat_id, "Sirf Swaroop Singh Bhati liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye message karein.")
             return
@@ -878,7 +929,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
             sess = {"state": state, "draft": _new_draft(), "history": []}
         # If user is idle and no AI keys configured, give crisp /new prompt
         if not (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-            if not state:
+            if not state or state == "COMPLETED":
                 tg.send_message(chat_id, "Naya quotation banane ke liye `/new` likhein ya price check karne ke liye `/search <brand>`.")
             else:
                 _send_confirmation(chat_id, sess["draft"])
@@ -889,9 +940,16 @@ def _handle_message(msg: dict[str, Any]) -> None:
 
     draft = sess.setdefault("draft", _new_draft())
 
+    # Guard modal prompts: command/update sentences route to unified AI reducer instead of corrupting field
+    if state in {"ASK_BILLED_TO", "ASK_EVENT_NAME", "ASK_EVENT_VENUE", "ASK_EVENT_DATE", "ASK_CHARGES"}:
+        if _nl_text_override(text) and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
+            ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text, state=state)
+            _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
+            return
+
     if state == "ASK_BILLED_TO":
         draft["billed_to"] = text
-        _prompt_next_missing_or_confirm(chat_id, user_id, sess)
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess, history_user_msg=text)
         return
 
     if state == "ASK_EVENT_NAME":
@@ -900,7 +958,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
             draft.setdefault("skipped_fields", []).append("event_name")
         else:
             draft["event_name"] = text
-        _prompt_next_missing_or_confirm(chat_id, user_id, sess)
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess, history_user_msg=text)
         return
 
     if state == "ASK_EVENT_VENUE":
@@ -909,7 +967,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
             draft.setdefault("skipped_fields", []).append("event_venue")
         else:
             draft["event_venue"] = text
-        _prompt_next_missing_or_confirm(chat_id, user_id, sess)
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess, history_user_msg=text)
         return
 
     if state == "ASK_EVENT_DATE":
@@ -1093,6 +1151,27 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         sess = {"state": "CONFIRM", "draft": _new_draft()}
     draft = sess["draft"]
 
+    if sess.get("state") == "COMPLETED" and draft.get("doc_no") and not data.startswith("revise:") and not data.startswith("confirm:"):
+        draft["_is_revision"] = True
+
+    if data == "revise:open":
+        if draft.get("doc_no"):
+            draft["_is_revision"] = True
+        sess["state"] = "CONFIRM"
+        save_user_session(user_id, sess)
+        _send_confirmation(chat_id, draft)
+        return
+
+    if data == "revise:new":
+        sess = {"state": "ASK_BILLED_TO", "draft": _new_draft(), "history": []}
+        save_user_session(user_id, sess)
+        tg.send_message(
+            chat_id,
+            "🆕 *Naya Quotation Shuru*\n\n"
+            "Step 1/5: *BILLED TO* (Client / Company ka naam) likhein:",
+        )
+        return
+
     if data == "date:today":
         draft["event_date"] = datetime.now(IST).strftime("%d-%b-%Y")
         _prompt_next_missing_or_confirm(chat_id, user_id, sess, f"📅 Event Date set: `{draft['event_date']}`")
@@ -1151,7 +1230,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
                 sel["quantity"] = entry["quantity"]
                 draft["items"].append(sel)
 
-        _process_next_ambiguous_or_confirm(chat_id, user_id, sess)
+        _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
         return
 
     if data.startswith("swap:"):

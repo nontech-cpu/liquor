@@ -322,6 +322,85 @@ def run_tests():
         assert "🎤" not in s_now["history"][-1]["u"]
     print("[PASS] Deterministic ASK_EVENT_DATE fallback & transcript reconciliation verified!")
 
+    # 6f. Industrial regression matrix: date edge cases, COMPLETED post-PDF revision + compound edit+generate + modal NL safety
+    assert ai_mod.normalize_date_str("1. January 2027") == "01-Jan-2027"
+    assert ai_mod.normalize_date_str("20. Feb 2027") == "20-Feb-2027"
+    assert ai_mod.normalize_date_str("25/12/2026") == "25-Dec-2026"
+    assert ai_mod.normalize_date_str("2027-01-01") == "01-Jan-2027"
+    assert ai_mod.extract_explicit_date("1. January 2027") == "01-Jan-2027"
+
+    # LLM hallucinated 20-Jan-2027 on transcript "1. January 2027" -> must snap to 01-Jan-2027!
+    rec_dt = ai_mod._reconcile_with_transcript(
+        {"intent": "quotation_update", "event_date": "20-Jan-2027"},
+        "1. January 2027",
+    )
+    assert rec_dt["event_date"] == "01-Jan-2027", rec_dt
+
+    # Post-PDF COMPLETED revision flow + compound edit+generate
+    clear_user_session(1001)
+    sent_docs.clear()
+    sheet_calls.clear()
+    save_user_session(1001, {
+        "state": "CONFIRM",
+        "draft": {
+            "doc_title": "QUOTATION", "doc_no": "", "billed_to": "Mr. Rajesh Kumar",
+            "event_name": "New Year party", "event_venue": "Jodhpur", "event_date": "01-Jan-2027",
+            "items": [{**lions_hits[0], "quantity": 10}],
+            "discount": 20000.0, "discount_percent": 0.0, "transportation": 0.0, "marketing_cost": 0.0,
+        },
+        "history": [],
+    })
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "edit_message_text", fake_edit_msg), \
+         patch.object(webhook_mod.tg, "answer_callback_query", fake_answer_cb), \
+         patch.object(webhook_mod.tg, "send_document", fake_send_doc), \
+         patch("lib.webhook_handler.log_order_to_sheet", fake_log_sheet), \
+         patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")):
+        # Generate initial PDF -> session MUST remain in COMPLETED state (not wiped!)
+        webhook_mod.process_telegram_update({
+            "callback_query": {
+                "id": "cb_gen1", "from": {"id": 1001, "first_name": "Owner"},
+                "message": {"chat": {"id": 1001}, "message_id": 70}, "data": "confirm:generate",
+            }
+        })
+        assert len(sent_docs) == 1
+        doc1_no = get_user_session(1001)["draft"]["doc_no"]
+        assert get_user_session(1001)["state"] == "COMPLETED"
+
+        # Immediately revise discount to 30000 & regenerate PDF in ONE command!
+        with patch.object(ai_mod, "_transcribe_groq_whisper", return_value="discount 30000 karo 20000 ki jagah aur wapis quotation generate karo"), \
+             patch.object(ai_mod, "_call_gemini", return_value={
+                 "intent": "quotation_update", "confirm_and_generate": True,
+                 "discount": 30000, "items_add": [], "items_remove": [],
+             }):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "voice": {"file_id": "v7", "duration": 4, "file_size": 7000}}})
+            assert len(sent_docs) == 2, f"Expected revised PDF, got {len(sent_docs)}"
+            rev_draft = get_user_session(1001)["draft"]
+            assert rev_draft["doc_no"] == f"{doc1_no}-R1", rev_draft["doc_no"]
+            assert rev_draft["billed_to"] == "Mr. Rajesh Kumar"
+            assert rev_draft["discount"] == 30000.0
+            assert len(sheet_calls) == 2 and sheet_calls[-1][0]["discount"] == 30000.0
+
+        # New quotation intent resets cleanly
+        with patch.object(ai_mod, "_call_gemini", return_value={"intent": "new_quotation", "billed_to": "Vikram", "items_add": [], "items_remove": []}):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "text": "naya quotation shuru karo Vikram ke liye"}})
+            s_fresh = get_user_session(1001)
+            assert s_fresh["draft"]["billed_to"] == "Vikram"
+            assert s_fresh["draft"]["items"] == []
+
+        # Modal ASK_BILLED_TO guard: plain business name with "Event" stays literal, while command overrides cleanly!
+        webhook_mod.process_telegram_update(msg_u("/new"))
+        assert get_user_session(1001)["state"] == "ASK_BILLED_TO"
+        webhook_mod.process_telegram_update(msg_u("Jaipur Event Planners"))
+        assert get_user_session(1001)["draft"]["billed_to"] == "Jaipur Event Planners"
+        with patch.object(ai_mod, "_call_gemini", return_value={"intent": "quotation_update", "discount": 5000, "items_add": [], "items_remove": []}):
+            # Currently in ASK_EVENT_NAME; typing "discount 5000 karo" must NOT save event_name="discount 5000 karo"!
+            webhook_mod.process_telegram_update(msg_u("discount 5000 karo"))
+            s_guard = get_user_session(1001)
+            assert s_guard["draft"]["discount"] == 5000.0
+            assert s_guard["draft"]["event_name"] == ""
+    print("[PASS] Industrial matrix: date override, COMPLETED PDF revisions (-R1), compound edit+generate & modal guards verified!")
+
     # 7. Verify Flask app.py routes for Vercel
     client = flask_app_mod.app.test_client()
     r1 = client.get("/")
