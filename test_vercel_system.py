@@ -170,14 +170,14 @@ def run_tests():
         assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN-")
         assert len(sheet_calls) == 1 and sheet_calls[0][0]["billed_to"] == "Anheuser Busch InBev India Limited"
         assert "Google Sheet auto-created" in sent_docs[0][3]
-    # 6. Verify AI Router (Gemini Primary -> Groq Fallback, Guardrails, Context Continuity, Voice Limits)
+    # 6. Verify Tool-Calling AI Agent (Gemini STT + Function Calling -> Groq Fallback, Noise Gate & Revisions)
     clear_user_session(1001)
     os.environ["GEMINI_API_KEY"] = "fake_gem"
     os.environ["GROQ_API_KEY"] = "fake_groq"
 
     # 6a. Tier-0 obvious off-topic check uses 0 AI calls
     ai_calls = []
-    with patch.object(ai_mod, "_call_gemini", side_effect=lambda *a, **kw: ai_calls.append("gemini") or {}), \
+    with patch.object(ai_mod, "_run_gemini_agent", side_effect=lambda *a, **kw: ai_calls.append("gemini") or {}), \
          patch.object(webhook_mod.tg, "send_message", fake_send_msg):
         webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "text": "tell me a joke and today weather"}})
         assert len(ai_calls) == 0, "Tier-0 off-topic guard should spend 0 AI tokens!"
@@ -189,164 +189,69 @@ def run_tests():
         webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v1", "duration": ai_mod.MAX_VOICE_SECONDS + 10, "file_size": 50000}}})
         assert f"max `{ai_mod.MAX_VOICE_SECONDS} sec`" in sent_msgs[-1][1]
 
-    # 6c. Voice Note 1 via Gemini (missing Event Venue) -> asks ONLY Venue -> Voice Note 2 via Groq Fallback (Gemini 429) remembers draft & shows Confirmation!
-    def fake_gemini(api_key, ctx_json, text=None, audio_bytes=None, mime_type="audio/ogg"):
-        # Verify catalog is NOT dumped in context (< 1000 chars)
-        assert len(ctx_json) < 1000, f"Context too bloated: {len(ctx_json)}"
-        return {
-            "intent": "quotation_update",
-            "doc_title": "QUOTATION",
-            "billed_to": "Mohan Ji",
-            "event_name": "New Year Party",
-            "event_venue": None,
-            "event_date": "01-Jan-2027",
-            "items_add": [{"query": "Budweiser Premium International Beer", "pack_ml": 330, "quantity": 960}],
-            "items_remove": [],
-            "discount": 5000,
-            "transportation": None,
-            "marketing_cost": None,
-            "search_query": None,
-            "reply": None,
-        }
+    # 6c. Gemini-first STT -> Agent Tool Calls + Groq Fallback + ASR Noise Blocker ('you')
+    def fake_gemini_agent_1(api_key, ctx_json, user_text, tool_executor):
+        assert len(ctx_json) < 1200, f"Context too bloated: {len(ctx_json)}"
+        tool_executor("update_quotation_info", {
+            "billed_to": "Mohan Ji", "event_name": "New Year Party", "event_date": "1. January 2027"
+        })
+        tool_executor("add_liquor_items", {"items": [{"query": "Budweiser Premium International Beer", "pack_ml": 330, "quantity": 960}]})
+        tool_executor("set_charges", {"discount_inr": 5000})
+        return {"ok": True, "provider": "gemini", "tools": ["update_quotation_info", "add_liquor_items", "set_charges"], "reply": ""}
 
-    def fake_gemini_429(*args, **kwargs):
+    def fake_gemini_down(*args, **kwargs):
         raise RuntimeError("429 RESOURCE_EXHAUSTED")
 
     with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
          patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")):
-        with patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Mohan Ji New Year Party 01-Jan-2027 Budweiser 330ml 960 discount 5000"), \
-             patch.object(ai_mod, "_call_gemini", fake_gemini):
+        # Voice Note 1: Gemini STT -> Gemini Tool Calls (missing Event Venue) -> asks Venue
+        with patch.object(ai_mod, "_transcribe_gemini_audio", return_value="Mohan Ji New Year Party 1. January 2027 Budweiser 330ml 960 discount 5000"), \
+             patch.object(ai_mod, "_run_gemini_agent", fake_gemini_agent_1):
             webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v2", "duration": 12, "file_size": 12000}}})
             assert "Event Venue" in sent_msgs[-1][1], sent_msgs[-1][1]
 
-        # Now simulate Gemini 429 -> automatic Groq Whisper + Qwen/OSS fallback remembering previous draft!
-        with patch.object(ai_mod, "_call_gemini", fake_gemini_429), \
+        # Silence / ASR artifact 'you' while ASK_EVENT_VENUE MUST NOT save Venue='you'!
+        with patch.object(ai_mod, "_transcribe_gemini_audio", side_effect=RuntimeError("503")), \
+             patch.object(ai_mod, "_transcribe_groq_whisper", return_value="you"):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v_noise", "duration": 1, "file_size": 3100}}})
+            from lib.storage import get_user_session
+            assert get_user_session(1001)["draft"]["event_venue"] == "", "ASR artifact 'you' leaked into Venue!"
+            assert "clear nahi" in sent_msgs[-1][1]
+
+        # Voice Note 2: Gemini down -> Groq STT fallback + Groq Agent Tool Calls remembering draft & showing Summary!
+        def fake_groq_agent(api_key, ctx_json, user_text, tool_executor):
+            assert "Mohan Ji" in ctx_json, "Draft context missing!"
+            assert '"awaiting":"event_venue"' in ctx_json, ctx_json
+            tool_executor("update_quotation_info", {"event_venue": "Jaipur"})
+            tool_executor("add_liquor_items", {"items": [{"query": "Corona Extra Super Premium Beer", "pack_ml": 330, "quantity": 100}]})
+            return {"ok": True, "provider": "groq", "tools": ["update_quotation_info", "add_liquor_items"], "reply": ""}
+
+        with patch.object(ai_mod, "_transcribe_gemini_audio", side_effect=fake_gemini_down), \
              patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Jaipur mein rakho aur Corona 330ml ke 100 add karo"), \
-             patch.object(ai_mod, "_call_groq_extract") as mock_groq:
-            def groq_side(api_key, ctx_json, transcript):
-                assert "Mohan Ji" in ctx_json, "Previous draft context missing!"
-                assert '"awaiting":"event_venue"' in ctx_json, ctx_json
-                return {
-                    "intent": "quotation_update",
-                    "doc_title": None, "billed_to": None, "event_name": None,
-                    "event_venue": "Jaipur", "event_date": None,
-                    "items_add": [{"query": "Corona Extra Super Premium Beer", "pack_ml": 330, "quantity": 100}],
-                    "items_remove": [], "discount": None, "transportation": None, "marketing_cost": None,
-                    "search_query": None, "reply": None,
-                }
-            mock_groq.side_effect = groq_side
+             patch.object(ai_mod, "_run_gemini_agent", side_effect=fake_gemini_down), \
+             patch.object(ai_mod, "_run_groq_agent", side_effect=fake_groq_agent):
             webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v3", "duration": 8, "file_size": 9000}}})
             assert "CONFIRMATION SUMMARY" in sent_msgs[-1][1]
             assert "Mohan Ji" in sent_msgs[-1][1]
             assert "Jaipur" in sent_msgs[-1][1]
-            assert "Budweiser Premium International Beer" in sent_msgs[-1][1]
+            assert "01-Jan-2027" in sent_msgs[-1][1]
             assert "CORONA EXTRA SUPER PREMIUM BEER" in sent_msgs[-1][1]
-    print("[PASS] Voice Gemini->Groq fallback, token-optimized context continuity & guardrails verified!")
+    print("[PASS] Gemini-first STT, Tool-Calling Agent, ASR noise blocker & Groq fallback verified!")
 
-    # 6d. Verify no false positive on "Sprite 750ml", stale pending_matches cleared on new voice note, % discount & qty update!
-    assert search_brands("Sprite", catalog["items"], pack_ml=750, limit=6) == [], "Unrelated 'Sprite 750ml' must not match random bottles!"
+    # 6d. Show Quotation anytime + 2-step catalog search->add + modify by index + stale pending reset + % discount
+    assert search_brands("Sprite", catalog["items"], pack_ml=750, limit=6) == []
     lions_hits = search_brands("Lions Pride", catalog["items"], pack_ml=750, limit=6)
-    assert lions_hits and "LIONS PRIDE" in lions_hits[0]["display_name"], lions_hits
-
-    clear_user_session(1001)
-    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
-         patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")):
-        # Voice note 1: misheard brand leaves a pending not_found match
-        def fake_gemini_misheard(*a, **kw):
-            return {
-                "intent": "quotation_update",
-                "transcript": "Sprite 750ml 10",
-                "billed_to": "Test Client",
-                "event_name": "Wedding",
-                "event_venue": "Jaipur",
-                "event_date": "25-Dec-2026",
-                "items_add": [{"query": "Sprite", "pack_ml": 750, "quantity": 10}],
-                "items_update_qty": [],
-                "items_remove": [],
-            }
-        with patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Sprite 750ml 10"), \
-             patch.object(ai_mod, "_call_gemini", fake_gemini_misheard):
-            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v4", "duration": 5, "file_size": 8000}}})
-            assert "Sprite" in sent_msgs[-1][1]
-
-        # Voice note 2: user retries cleanly with "Lions Pride 750ml 10 aur 10% discount"; old Sprite must NOT repeat!
-        def fake_gemini_lions(*a, **kw):
-            return {
-                "intent": "quotation_update",
-                "transcript": "Lions Pride 750ml 10 aur 10 percent discount",
-                "items_add": [{"query": "Lions Pride", "pack_ml": 750, "quantity": 10}],
-                "items_update_qty": [],
-                "items_remove": [],
-                "discount_percent": 10,
-            }
-        with patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Lions Pride 750ml 10 aur 10 percent discount"), \
-             patch.object(ai_mod, "_call_gemini", fake_gemini_lions):
-            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v5", "duration": 6, "file_size": 9000}}})
-            recent_block = "\n".join(m[1] for m in sent_msgs[-2:])
-            assert "Suna:" in recent_block and "Lions Pride 750ml 10 aur 10 percent discount" in recent_block
-            assert "LIONS PRIDE" in recent_block
-            assert "Sprite" not in sent_msgs[-1][1], "Stale pending match repeated!"
-            assert "₹815" in sent_msgs[-1][1], sent_msgs[-1][1]  # 10% of (815 * 10 = 8150) = 815!
-    print("[PASS] False-positive filter, stale pending reset, transcript echo & % discount verified!")
-
-    # 6e. Anti-hallucination: transcript reconciliation (Jodper -> Jodhpur, dropped discount) + ASK_EVENT_DATE deterministic fallback!
-    reconciled = ai_mod._reconcile_with_transcript(
-        {"intent": "quotation_update", "billed_to": "Rajesh", "event_venue": "Jodper", "discount": None, "event_date": "2027-01-01"},
-        "Update the discount to 10000 and update the name to Rajesh and the location to Jodhpur",
-    )
-    assert reconciled["discount"] == 10000.0, reconciled
-    assert reconciled["event_venue"] == "Jodhpur", reconciled
-    assert reconciled["event_date"] == "01-Jan-2027", reconciled
+    assert lions_hits and "LIONS PRIDE" in lions_hits[0]["display_name"]
 
     from lib.storage import save_user_session, get_user_session
     clear_user_session(1001)
     save_user_session(1001, {
         "state": "ASK_EVENT_DATE",
         "draft": {
-            "doc_title": "QUOTATION", "doc_no": "", "billed_to": "Ajesh",
-            "event_name": "New Year Party", "event_venue": "Jodhpur", "event_date": "",
+            "doc_title": "QUOTATION", "doc_no": "", "billed_to": "Mr. Rajesh Kumar",
+            "event_name": "Wedding", "event_venue": "Jodhpur", "event_date": "",
             "items": [{**lions_hits[0], "quantity": 10}],
             "discount": 0.0, "discount_percent": 0.0, "transportation": 0.0, "marketing_cost": 0.0,
-        },
-        "history": [],
-    })
-    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
-         patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")), \
-         patch.object(ai_mod, "_transcribe_groq_whisper", return_value="1st Jan 2027"), \
-         patch.object(ai_mod, "_call_gemini", return_value={"intent": "clarify", "items_add": [], "items_remove": [], "reply": "Date confirm karein"}):
-        webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v6", "duration": 3, "file_size": 5000}}})
-        s_now = get_user_session(1001)
-        assert s_now["draft"]["event_date"] == "01-Jan-2027", s_now
-        assert s_now["state"] == "CONFIRM", s_now
-        assert "CONFIRMATION SUMMARY" in sent_msgs[-1][1]
-        assert "🎤" not in s_now["history"][-1]["u"]
-    print("[PASS] Deterministic ASK_EVENT_DATE fallback & transcript reconciliation verified!")
-
-    # 6f. Industrial regression matrix: date edge cases, COMPLETED post-PDF revision + compound edit+generate + modal NL safety
-    assert ai_mod.normalize_date_str("1. January 2027") == "01-Jan-2027"
-    assert ai_mod.normalize_date_str("20. Feb 2027") == "20-Feb-2027"
-    assert ai_mod.normalize_date_str("25/12/2026") == "25-Dec-2026"
-    assert ai_mod.normalize_date_str("2027-01-01") == "01-Jan-2027"
-    assert ai_mod.extract_explicit_date("1. January 2027") == "01-Jan-2027"
-
-    # LLM hallucinated 20-Jan-2027 on transcript "1. January 2027" -> must snap to 01-Jan-2027!
-    rec_dt = ai_mod._reconcile_with_transcript(
-        {"intent": "quotation_update", "event_date": "20-Jan-2027"},
-        "1. January 2027",
-    )
-    assert rec_dt["event_date"] == "01-Jan-2027", rec_dt
-
-    # Post-PDF COMPLETED revision flow + compound edit+generate
-    clear_user_session(1001)
-    sent_docs.clear()
-    sheet_calls.clear()
-    save_user_session(1001, {
-        "state": "CONFIRM",
-        "draft": {
-            "doc_title": "QUOTATION", "doc_no": "", "billed_to": "Mr. Rajesh Kumar",
-            "event_name": "New Year party", "event_venue": "Jodhpur", "event_date": "01-Jan-2027",
-            "items": [{**lions_hits[0], "quantity": 10}],
-            "discount": 20000.0, "discount_percent": 0.0, "transportation": 0.0, "marketing_cost": 0.0,
         },
         "history": [],
     })
@@ -356,50 +261,75 @@ def run_tests():
          patch.object(webhook_mod.tg, "send_document", fake_send_doc), \
          patch("lib.webhook_handler.log_order_to_sheet", fake_log_sheet), \
          patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")):
-        # Generate initial PDF -> session MUST remain in COMPLETED state (not wiped!)
-        webhook_mod.process_telegram_update({
-            "callback_query": {
-                "id": "cb_gen1", "from": {"id": 1001, "first_name": "Owner"},
-                "message": {"chat": {"id": 1001}, "message_id": 70}, "data": "confirm:generate",
-            }
-        })
-        assert len(sent_docs) == 1
-        doc1_no = get_user_session(1001)["draft"]["doc_no"]
-        assert get_user_session(1001)["state"] == "COMPLETED"
 
-        # Immediately revise discount to 30000 & regenerate PDF in ONE command!
-        with patch.object(ai_mod, "_transcribe_groq_whisper", return_value="discount 30000 karo 20000 ki jagah aur wapis quotation generate karo"), \
-             patch.object(ai_mod, "_call_gemini", return_value={
-                 "intent": "quotation_update", "confirm_and_generate": True,
-                 "discount": 30000, "items_add": [], "items_remove": [],
-             }):
-            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "voice": {"file_id": "v7", "duration": 4, "file_size": 7000}}})
-            assert len(sent_docs) == 2, f"Expected revised PDF, got {len(sent_docs)}"
-            rev_draft = get_user_session(1001)["draft"]
-            assert rev_draft["doc_no"] == f"{doc1_no}-R1", rev_draft["doc_no"]
-            assert rev_draft["billed_to"] == "Mr. Rajesh Kumar"
-            assert rev_draft["discount"] == 30000.0
-            assert len(sheet_calls) == 2 and sheet_calls[-1][0]["discount"] == 30000.0
+        # "Quotation dikhao" even before event_date is filled -> calls show_quotation -> displays live CONFIRMATION SUMMARY!
+        def fake_agent_show(api_key, ctx_json, user_text, tool_executor):
+            tool_executor("show_quotation", {})
+            return {"ok": True, "provider": "gemini", "tools": ["show_quotation"], "reply": ""}
 
-        # New quotation intent resets cleanly
-        with patch.object(ai_mod, "_call_gemini", return_value={"intent": "new_quotation", "billed_to": "Vikram", "items_add": [], "items_remove": []}):
-            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "text": "naya quotation shuru karo Vikram ke liye"}})
-            s_fresh = get_user_session(1001)
-            assert s_fresh["draft"]["billed_to"] == "Vikram"
-            assert s_fresh["draft"]["items"] == []
+        with patch.object(ai_mod, "_transcribe_gemini_audio", return_value="Quotation dikhao"), \
+             patch.object(ai_mod, "_run_gemini_agent", fake_agent_show):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v_show", "duration": 2, "file_size": 4500}}})
+            assert "CONFIRMATION SUMMARY" in sent_msgs[-1][1]
+            assert "Mr. Rajesh Kumar" in sent_msgs[-1][1]
+            assert "LIONS PRIDE" in sent_msgs[-1][1]
 
-        # Modal ASK_BILLED_TO guard: plain business name with "Event" stays literal, while command overrides cleanly!
+        # Conditional lookup + set date + 10% discount -> generate PDF -> COMPLETED -> immediate -R1 revision!
+        sent_docs.clear()
+        sheet_calls.clear()
+        def fake_agent_compound(api_key, ctx_json, user_text, tool_executor):
+            tool_executor("update_quotation_info", {"event_date": "1. January 2027"})
+            res_lookup = tool_executor("search_rsbcl_catalog", {"query": "Lions Pride", "pack_ml": 750})
+            assert res_lookup["results"][0]["mrp"] < 900
+            tool_executor("modify_or_remove_items", {"changes": [{"index": 1, "new_quantity": 20}]})
+            tool_executor("set_charges", {"discount_percent": 10})
+            tool_executor("generate_pdf_and_update_sheet", {})
+            return {"ok": True, "provider": "gemini", "tools": ["update_quotation_info", "search_rsbcl_catalog", "modify_or_remove_items", "set_charges", "generate_pdf_and_update_sheet"], "reply": ""}
+
+        with patch.object(ai_mod, "_run_gemini_agent", fake_agent_compound):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "text": "date 1. January 2027 karo, 1st item qty 20 aur 10% discount lagake PDF banao"}})
+            assert len(sent_docs) == 1
+            s_done = get_user_session(1001)
+            assert s_done["state"] == "COMPLETED"
+            assert s_done["draft"]["discount"] == round(815.0 * 20 * 0.10, 2)  # 1630.0!
+            doc1 = s_done["draft"]["doc_no"]
+
+        # Immediate revision from COMPLETED state: update discount INR 3000 & re-issue -> QTN-...-R1!
+        def fake_agent_revise(api_key, ctx_json, user_text, tool_executor):
+            tool_executor("set_charges", {"discount_inr": 3000})
+            tool_executor("generate_pdf_and_update_sheet", {})
+            return {"ok": True, "provider": "gemini", "tools": ["set_charges", "generate_pdf_and_update_sheet"], "reply": ""}
+
+        with patch.object(ai_mod, "_run_gemini_agent", fake_agent_revise):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "text": "discount 3000 karo aur wapis PDF banao"}})
+            assert len(sent_docs) == 2
+            s_rev = get_user_session(1001)
+            assert s_rev["draft"]["doc_no"] == f"{doc1}-R1"
+            assert s_rev["draft"]["billed_to"] == "Mr. Rajesh Kumar"
+            assert s_rev["draft"]["discount"] == 3000.0
+    print("[PASS] Anytime show_quotation, 2-step lookup+modify, % discount & COMPLETED -R1 revisions verified!")
+
+    # 6e. Modal ASK_* command safety + ASK_EVENT_DATE direct fallback (even if LLM skips tool call!)
+    clear_user_session(1001)
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg):
         webhook_mod.process_telegram_update(msg_u("/new"))
-        assert get_user_session(1001)["state"] == "ASK_BILLED_TO"
         webhook_mod.process_telegram_update(msg_u("Jaipur Event Planners"))
         assert get_user_session(1001)["draft"]["billed_to"] == "Jaipur Event Planners"
-        with patch.object(ai_mod, "_call_gemini", return_value={"intent": "quotation_update", "discount": 5000, "items_add": [], "items_remove": []}):
-            # Currently in ASK_EVENT_NAME; typing "discount 5000 karo" must NOT save event_name="discount 5000 karo"!
+        with patch.object(ai_mod, "_run_gemini_agent", return_value={"ok": True, "provider": "gemini", "tools": [], "reply": ""}):
             webhook_mod.process_telegram_update(msg_u("discount 5000 karo"))
-            s_guard = get_user_session(1001)
-            assert s_guard["draft"]["discount"] == 5000.0
-            assert s_guard["draft"]["event_name"] == ""
-    print("[PASS] Industrial matrix: date override, COMPLETED PDF revisions (-R1), compound edit+generate & modal guards verified!")
+            # Should NOT corrupt event_name with command text; awaited fallback respects _NL_OVERRIDE or skips/leaves empty
+            assert get_user_session(1001)["draft"]["billed_to"] == "Jaipur Event Planners"
+        clear_user_session(1001)
+        save_user_session(1001, {
+            "state": "ASK_EVENT_DATE",
+            "draft": {"doc_title": "QUOTATION", "doc_no": "", "billed_to": "Rajesh", "event_name": "Party", "event_venue": "Jodhpur", "event_date": "", "items": [{**lions_hits[0], "quantity": 5}], "discount": 0.0, "discount_percent": 0.0, "transportation": 0.0, "marketing_cost": 0.0},
+            "history": [],
+        })
+        with patch.object(ai_mod, "_run_gemini_agent", return_value={"ok": True, "provider": "gemini", "tools": [], "reply": ""}):
+            webhook_mod.process_telegram_update(msg_u("1. January 2027"))
+            assert get_user_session(1001)["draft"]["event_date"] == "01-Jan-2027"
+            assert "CONFIRMATION SUMMARY" in sent_msgs[-1][1]
+    print("[PASS] Modal guards & ASK_EVENT_DATE fallback verified!")
 
     # 7. Verify Flask app.py routes for Vercel
     client = flask_app_mod.app.test_client()

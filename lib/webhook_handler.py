@@ -22,7 +22,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from lib import telegram_api as tg
-from lib.ai_router import MAX_VOICE_BYTES, MAX_VOICE_SECONDS, is_obvious_off_topic, normalize_date_str, route_ai_extract
+from lib.agent_tools import (
+    DraftToolSession,
+    is_asr_noise,
+    new_empty_draft,
+    normalize_date_str,
+    recalc_percent_discount,
+)
+from lib.ai_router import MAX_VOICE_BYTES, MAX_VOICE_SECONDS, is_obvious_off_topic, run_quotation_agent
 from lib.brand_matcher import normalize_text, parse_and_match_lines, search_brands
 from lib.iems_sync import export_pricelist_excel_bytes, sync_rsbcl_prices
 from lib.pdf_reportlab import compute_totals, format_inr, generate_pdf_bytes, number_to_words_inr
@@ -92,7 +99,8 @@ def _recalc_percent_discount(draft: dict[str, Any]) -> None:
 
 _NL_OVERRIDE_RE = re.compile(
     r"\b(discount|transport|transportation|marketing|percent|update|change|remove|hata|hatao|"
-    r"delete|kar\s*do|karo|laga|lagao|pdf|banao|generate|genrate|confirm|cancel|invoice|wapis)\b|%",
+    r"delete|kar\s*do|karo|laga|lagao|pdf|banao|generate|genrate|confirm|cancel|invoice|wapis|"
+    r"dikhao|show|preview|summary|batao|check|naya|qty|quantity)\b|%",
     re.IGNORECASE,
 )
 
@@ -156,7 +164,7 @@ def _apply_awaited_state_fallback(
     if data.get("intent") not in {"quotation_update", "clarify"}:
         return
     raw = (user_label or "").strip()
-    if not raw or raw == "(voice)":
+    if is_asr_noise(raw) or raw == "(voice)":
         return
     low = raw.lower()
 
@@ -510,56 +518,126 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
     })
 
 
-def _apply_ai_result(
+def _run_agent_turn(
     chat_id: int,
     user_id: int,
     user: dict[str, Any],
     sess: dict[str, Any],
-    ai_res: dict[str, Any],
-    user_label: str,
-    is_voice: bool = False,
+    text: str | None = None,
+    audio_bytes: bytes | None = None,
+    mime_type: str = "audio/ogg",
 ) -> None:
-    if not ai_res.get("ok"):
-        if ai_res.get("reason") == "no_keys":
+    is_voice = audio_bytes is not None
+    cur_state = sess.get("state")
+    draft = sess.setdefault("draft", new_empty_draft())
+    catalog = get_pricelist()
+    tool_sess = DraftToolSession(sess, catalog.get("items", []))
+
+    agent_res = run_quotation_agent(
+        draft=draft,
+        history=sess.get("history"),
+        tool_executor=tool_sess.execute,
+        text=text,
+        audio_bytes=audio_bytes,
+        mime_type=mime_type,
+        state=cur_state,
+    )
+
+    if not agent_res.get("ok"):
+        if agent_res.get("reason") == "no_keys":
             tg.send_message(chat_id, "⚠️ Voice AI keys set nahi hain. `/new` se type karein ya keyboard mic use karein.")
         else:
             tg.send_message(chat_id, "⚠️ Voice service abhi busy hai. Phone keyboard mic se text bhejein ya `/new` use karein.")
         return
 
-    data = ai_res["data"]
-    intent = data.get("intent")
-    cur_state = sess.get("state")
-    draft = sess.setdefault("draft", _new_draft())
-    safe_heard = (user_label or "").replace("_", " ").replace("*", "").replace("`", "")
-    heard_line = f"🎤 *Suna:* _{safe_heard}_\n" if is_voice and safe_heard and safe_heard != "(voice)" else ""
+    if agent_res.get("noise_rejected"):
+        has_context = bool(draft.get("billed_to") or draft.get("items"))
+        if has_context:
+            who = draft.get("billed_to") or "active client"
+            kb = {"inline_keyboard": [[{"text": "📋 Show Quotation", "callback_data": "revise:open"}]]}
+            tg.send_message(
+                chat_id,
+                f"⚠️ Voice clear nahi sunai di (`{who}` ka draft saved hai).\nDubara bolein ya neeche button dabayein:",
+                reply_markup=kb,
+            )
+        else:
+            tg.send_message(chat_id, "⚠️ Voice clear nahi sunai di. Kripya dubara bolein ya `/new` likhein.")
+        return
 
-    if intent == "out_of_scope":
-        reply = data.get("reply") or "Sirf Swaroop Singh Bhati liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye message karein."
-        _record_turn(sess, user_label, reply)
+    transcript = str(agent_res.get("transcript") or text or "").strip()
+    safe_heard = transcript.replace("_", " ").replace("*", "").replace("`", "")
+    heard_line = f"🎤 *Suna:* _{safe_heard}_\n" if is_voice and safe_heard else ""
+
+    if agent_res.get("provider") == "tier0_guard" and not tool_sess.mutated:
+        reply = str(agent_res.get("reply") or "Sirf liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye message karein.")
+        _record_turn(sess, transcript, reply)
         save_user_session(user_id, sess)
         tg.send_message(chat_id, f"{heard_line}{reply}")
         return
 
-    if intent == "cancel":
-        clear_user_session(user_id)
-        tg.send_message(chat_id, f"{heard_line}❌ Current draft cancel ho gaya. Naya shuru karne ke liye `/new` likhein.")
+    # Deterministic single-field fallback only if no tool acted while bot awaited a simple answer
+    any_tool_acted = bool(
+        tool_sess.updates
+        or tool_sess.pending_new
+        or tool_sess.ui["show_summary"]
+        or tool_sess.ui["generate_pdf"]
+        or tool_sess.ui["reset"]
+        or tool_sess.ui["search_results"]
+    )
+    if not any_tool_acted and cur_state in {"ASK_BILLED_TO", "ASK_EVENT_NAME", "ASK_EVENT_VENUE", "ASK_EVENT_DATE", "ASK_CHARGES"}:
+        _apply_awaited_state_fallback(
+            cur_state,
+            tool_sess.draft,
+            transcript,
+            {"intent": "clarify", "items_add": [], "items_remove": []},
+            tool_sess.updates,
+        )
+
+    draft = tool_sess.draft
+    draft["pending_matches"] = list(tool_sess.pending_new)
+
+    # Priority 1: Pick buttons for ambiguous or unmatched bottles
+    if tool_sess.pending_new:
+        if tool_sess.ui.get("queued_generate_pdf"):
+            draft["queued_confirm_generate"] = True
+        _record_turn(sess, transcript, "Pick variant")
+        save_user_session(user_id, sess)
+        if heard_line or tool_sess.updates:
+            note_parts = [heard_line.strip()] if heard_line.strip() else []
+            if tool_sess.updates:
+                note_parts.append(f"✅ *Updated:* {', '.join(tool_sess.updates[:5])}")
+            tg.send_message(chat_id, "\n".join(note_parts))
+        _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
         return
 
-    if intent == "new_quotation":
-        draft = _new_draft()
-        sess["draft"] = draft
-        sess["state"] = None
-        sess["history"] = []
-        cur_state = None
-    elif cur_state == "COMPLETED" and draft.get("doc_no"):
-        draft["_is_revision"] = True
-        sess["state"] = "CONFIRM"
+    # Priority 2: Generate PDF + Update Google Sheet
+    if tool_sess.ui["generate_pdf"]:
+        if heard_line or tool_sess.updates:
+            upd = f"✅ *Updated:* {', '.join(tool_sess.updates[:5])}" if tool_sess.updates else ""
+            msg_note = f"{heard_line}{upd}".strip()
+            if msg_note:
+                tg.send_message(chat_id, msg_note)
+        _execute_pdf_and_sheet(chat_id, user_id, user, draft)
+        return
 
-    if intent == "search":
-        q = str(data.get("search_query") or user_label).strip()
-        catalog = get_pricelist()
-        matches = parse_and_match_lines(q, catalog.get("items", []))
-        cands = matches[0]["candidates"] if matches else search_brands(q, catalog.get("items", []), limit=6)
+    # Priority 3: Show Live Quotation Summary Card anytime ("quotation dikhao")
+    if tool_sess.ui["show_summary"]:
+        sess["state"] = "CONFIRM"
+        _record_turn(sess, transcript, "Show Quotation")
+        save_user_session(user_id, sess)
+        if heard_line or tool_sess.updates:
+            upd = f"✅ *Updated:* {', '.join(tool_sess.updates[:5])}" if tool_sess.updates else ""
+            note = f"{heard_line}{upd}".strip()
+            if note:
+                tg.send_message(chat_id, note)
+        _send_confirmation(chat_id, draft)
+        return
+
+    # Priority 4: Pure Price Lookup (no draft mutation)
+    if tool_sess.ui["search_results"] and not tool_sess.mutated:
+        sr = tool_sess.ui["search_results"]
+        q = sr["query"]
+        cands = sr["candidates"]
         if not cands:
             tg.send_message(chat_id, f"{heard_line}Koi match nahi mila for `{q}`.")
             return
@@ -567,160 +645,21 @@ def _apply_ai_result(
         for i, c in enumerate(cands[:6], start=1):
             lines.append(f"{i}. *{c['display_name']}* (`{c['pack_label']}`) → *₹{c['mrp']:.2f}*")
         reply = "\n".join(lines)
-        _record_turn(sess, user_label, f"Search {q}")
+        _record_turn(sess, transcript, f"Search {q}")
         save_user_session(user_id, sess)
         tg.send_message(chat_id, reply)
         return
 
-    wants_generate = bool(data.get("confirm_and_generate") or intent == "confirm_pdf")
-
-    # 1. Apply ALL field, item, and charge updates FIRST (atomic reducer order)
-    updates_summary: list[str] = []
-    if data.get("doc_title") in {"QUOTATION", "INVOICE"} and data["doc_title"] != draft.get("doc_title"):
-        draft["doc_title"] = data["doc_title"]
-        updates_summary.append(f"Type: {data['doc_title']}")
-    for fld, lbl in [
-        ("billed_to", "Client"),
-        ("event_name", "Event"),
-        ("event_venue", "Venue"),
-        ("event_date", "Date"),
-    ]:
-        val = data.get(fld)
-        if isinstance(val, str) and val.strip():
-            clean_val = normalize_date_str(val.strip()) if fld == "event_date" else val.strip()
-            if clean_val and str(draft.get(fld) or "").strip() != clean_val:
-                draft[fld] = clean_val
-                updates_summary.append(f"{lbl}: {clean_val}")
-
-    # Update quantity of existing items
-    for u_req in data.get("items_update_qty") or []:
-        uq_norm = normalize_text(str(u_req.get("query") or ""))
-        new_qty = max(1, int(u_req.get("quantity") or 1))
-        if not uq_norm:
-            continue
-        for it in draft.get("items", []):
-            if uq_norm in normalize_text(it["display_name"]) and int(it["quantity"]) != new_qty:
-                it["quantity"] = new_qty
-                updates_summary.append(f"{it['display_name']} qty={new_qty}")
-
-    # Remove items requested
-    for rem_q in data.get("items_remove") or []:
-        rq_norm = normalize_text(str(rem_q))
-        if not rq_norm:
-            continue
-        before = len(draft["items"])
-        draft["items"] = [it for it in draft["items"] if rq_norm not in normalize_text(it["display_name"])]
-        if len(draft["items"]) < before:
-            updates_summary.append(f"Removed: {rem_q}")
-
-    # Add items via deterministic RSBCL matcher (0 AI tokens for catalog!)
-    catalog = get_pricelist()
-    cat_items = catalog.get("items", [])
-    ambiguous: list[dict[str, Any]] = []
-    for item_req in data.get("items_add") or []:
-        q = str(item_req.get("query") or "").strip()
-        if not q:
-            continue
-        pack_ml = item_req.get("pack_ml")
-        qty = max(1, int(item_req.get("quantity") or 1))
-        cands = search_brands(q, cat_items, pack_ml=pack_ml, limit=6)
-        raw_desc = f"{q} {f'{pack_ml}ml' if pack_ml else ''} x{qty}".strip()
-
-        if not cands:
-            ambiguous.append({
-                "raw_line": raw_desc, "query": q, "pack_ml": pack_ml,
-                "quantity": qty, "status": "not_found", "selected": None, "candidates": [],
-            })
-            continue
-
-        top = cands[0]
-        second = cands[1] if len(cands) > 1 else None
-        pack_ok = (pack_ml is None) or (int(top["pack_size"]) == int(pack_ml))
-        clear_margin = (second is None) or (top["_score"] - second["_score"] >= 0.08)
-        exact_name = normalize_text(top["display_name"]) == normalize_text(q)
-
-        if pack_ok and (exact_name or (top["_score"] >= 0.85 and clear_margin)):
-            sel = dict(top)
-            sel["quantity"] = qty
-            draft["items"].append(sel)
-            updates_summary.append(f"+ {sel['display_name']} ({sel['pack_label']}) x{qty}")
-        else:
-            ambiguous.append({
-                "raw_line": raw_desc, "query": q, "pack_ml": pack_ml,
-                "quantity": qty, "status": "ambiguous", "selected": None, "candidates": cands,
-            })
-
-    # Charges & Discounts (compute % discount after item deltas so gross is current)
-    if data.get("discount_percent") is not None:
-        pct = max(0.0, float(data["discount_percent"]))
-        if float(draft.get("discount_percent") or 0) != pct or pct > 0:
-            draft["discount_percent"] = pct
-            _recalc_percent_discount(draft)
-            updates_summary.append(f"Discount: {pct:g}% (₹{draft['discount']:,.0f})")
-    elif data.get("discount") is not None:
-        new_d = max(0.0, float(data["discount"]))
-        if float(draft.get("discount") or 0) != new_d or float(draft.get("discount_percent") or 0) != 0.0:
-            draft["discount_percent"] = 0.0
-            draft["discount"] = new_d
-            updates_summary.append(f"Discount: ₹{draft['discount']:,.0f}")
-    else:
-        _recalc_percent_discount(draft)
-
-    for ch_k, ch_lbl in [
-        ("transportation", "Transport"),
-        ("marketing_cost", "Marketing"),
-    ]:
-        val = data.get(ch_k)
-        if val is not None:
-            new_v = max(0.0, float(val))
-            if float(draft.get(ch_k) or 0) != new_v:
-                draft[ch_k] = new_v
-                updates_summary.append(f"{ch_lbl}: ₹{draft[ch_k]:,.0f}")
-
-    # Deterministic fallback when bot specifically awaited a field (e.g. ASK_EVENT_DATE) & LLM dropped it
-    _apply_awaited_state_fallback(cur_state, draft, user_label, data, updates_summary)
-
-    draft["pending_matches"] = ambiguous
-    if ambiguous:
-        draft["queued_confirm_generate"] = wants_generate
-        _record_turn(sess, user_label, "Pick variant")
-        save_user_session(user_id, sess)
-        if heard_line or updates_summary:
-            note_parts = [heard_line.strip()] if heard_line.strip() else []
-            if updates_summary:
-                note_parts.append(f"✅ *Updated:* {', '.join(updates_summary[:5])}")
-            tg.send_message(chat_id, "\n".join(note_parts))
-        _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
-        return
-
-    # 2. Compound edit + generate PDF flow
-    if wants_generate:
-        if not _next_missing_field(draft):
-            if heard_line or updates_summary:
-                upd = f"✅ *Updated:* {', '.join(updates_summary[:5])}" if updates_summary else ""
-                msg_note = f"{heard_line}{upd}".strip()
-                if msg_note:
-                    tg.send_message(chat_id, msg_note)
-            _execute_pdf_and_sheet(chat_id, user_id, user, draft)
-            return
-        _prompt_next_missing_or_confirm(
-            chat_id,
-            user_id,
-            sess,
-            summary_prefix=f"{heard_line}Pehle baki details poori karein:",
-            history_user_msg=user_label,
-        )
-        return
-
-    if intent == "clarify" and data.get("reply") and not updates_summary:
-        reply = str(data["reply"])
-        _record_turn(sess, user_label, reply)
+    # Priority 5: Conversational agent reply if no updates happened
+    if agent_res.get("reply") and not tool_sess.updates:
+        reply = str(agent_res["reply"])
+        _record_turn(sess, transcript, reply)
         save_user_session(user_id, sess)
         tg.send_message(chat_id, f"{heard_line}{reply}")
         return
 
-    prefix = f"{heard_line}✅ *Updated:* {', '.join(updates_summary[:5])}" if updates_summary else heard_line.strip()
-    _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix=prefix, history_user_msg=user_label)
+    prefix = f"{heard_line}✅ *Updated:* {', '.join(tool_sess.updates[:5])}" if tool_sess.updates else heard_line.strip()
+    _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix=prefix, history_user_msg=transcript)
 
 
 def _handle_voice(msg: dict[str, Any]) -> None:
@@ -762,15 +701,7 @@ def _handle_voice(msg: dict[str, Any]) -> None:
         tg.send_message(chat_id, f"⚠️ Voice download failed: `{exc}`")
         return
 
-    ai_res = route_ai_extract(
-        draft=sess.get("draft"),
-        history=sess.get("history"),
-        audio_bytes=audio_bytes,
-        mime_type=mime_type,
-        state=sess.get("state"),
-    )
-    transcript = str(ai_res.get("transcript") or "(voice)").strip()
-    _apply_ai_result(chat_id, user_id, user, sess, ai_res, transcript, is_voice=True)
+    _run_agent_turn(chat_id, user_id, user, sess, audio_bytes=audio_bytes, mime_type=mime_type)
 
 
 def _handle_message(msg: dict[str, Any]) -> None:
@@ -918,33 +849,27 @@ def _handle_message(msg: dict[str, Any]) -> None:
         )
         return
 
-    # Non-command text -> Tier-0 wizard if inside step-by-step flow, else Tier-1 AI router
+    # Non-command text -> Tier-0 wizard if inside step-by-step flow, else Tool-Calling Agent
     sess = get_user_session(user_id)
     state = sess.get("state")
     if not state or state in {"CONFIRM", "COMPLETED"}:
-        if is_obvious_off_topic(text):
-            tg.send_message(chat_id, "Sirf Swaroop Singh Bhati liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye message karein.")
-            return
         if "draft" not in sess:
             sess = {"state": state, "draft": _new_draft(), "history": []}
-        # If user is idle and no AI keys configured, give crisp /new prompt
         if not (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
             if not state or state == "COMPLETED":
                 tg.send_message(chat_id, "Naya quotation banane ke liye `/new` likhein ya price check karne ke liye `/search <brand>`.")
             else:
                 _send_confirmation(chat_id, sess["draft"])
             return
-        ai_res = route_ai_extract(draft=sess.get("draft"), history=sess.get("history"), text=text, state=state)
-        _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
+        _run_agent_turn(chat_id, user_id, user, sess, text=text)
         return
 
     draft = sess.setdefault("draft", _new_draft())
 
-    # Guard modal prompts: command/update sentences route to unified AI reducer instead of corrupting field
+    # Guard modal prompts: command/update sentences route to unified Agent instead of corrupting literal field
     if state in {"ASK_BILLED_TO", "ASK_EVENT_NAME", "ASK_EVENT_VENUE", "ASK_EVENT_DATE", "ASK_CHARGES"}:
         if _nl_text_override(text) and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-            ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text, state=state)
-            _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
+            _run_agent_turn(chat_id, user_id, user, sess, text=text)
             return
 
     if state == "ASK_BILLED_TO":
@@ -993,8 +918,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
             return
 
         if _nl_text_override(text) and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-            ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text, state=state)
-            _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
+            _run_agent_turn(chat_id, user_id, user, sess, text=text)
             return
 
         catalog = get_pricelist()
@@ -1017,14 +941,12 @@ def _handle_message(msg: dict[str, Any]) -> None:
         return
 
     if state == "WAIT_PICK" and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-        ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text, state=state)
-        _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
+        _run_agent_turn(chat_id, user_id, user, sess, text=text)
         return
 
     if state == "WAIT_MANUAL_SEARCH":
         if _nl_text_override(text) and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-            ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text, state=state)
-            _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
+            _run_agent_turn(chat_id, user_id, user, sess, text=text)
             return
         pending = draft.get("pending_matches", [])
         if not pending:
