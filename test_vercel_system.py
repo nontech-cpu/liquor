@@ -447,6 +447,50 @@ def run_tests():
     assert len(big_doc) >= 1 and len(big_pdf) > 20000
     print(f"[PASS] Production hardening matrix verified (idempotency, Hindi slang, WAIT_PICK queue, exact client, {len(big_doc)}-page auto-height PDF)!")
 
+    # 6h. Anti-loop & invalid pack guard: Lions Pride + 8000ML guard, CTX.pending visibility, resolve_pending_item & Clear All
+    clear_user_session(1001)
+    bdog = [x for x in catalog["items"] if "BLACK DOG" in x["display_name"] and x["pack_size"] == 750][0]
+    save_user_session(1001, {
+        "state": "WAIT_PICK",
+        "draft": {
+            **webhook_mod.new_empty_draft(),
+            "billed_to": "Mr. Devendra", "event_venue": "Jodhpur", "event_date": "01-Jan-2027",
+            "pending_matches": [
+                {"raw_line": "Lions Pride", "query": "Lions Pride", "pack_ml": None, "quantity": None, "status": "ambiguous", "selected": None, "candidates": lions_hits},
+                {"raw_line": "Black Dog 75ml x10", "query": "Black Dog", "pack_ml": 75, "quantity": 10, "status": "pack_unavailable", "selected": None, "candidates": [bdog]},
+            ],
+        },
+        "history": [],
+    })
+    ctx_with_pend = ai_mod.compact_context(get_user_session(1001)["draft"], [], state="WAIT_PICK")
+    assert '"pending"' in ctx_with_pend and "Lions Pride" in ctx_with_pend
+
+    ts_bound = webhook_mod.DraftToolSession(get_user_session(1001), catalog["items"])
+    res_8000 = ts_bound.execute("add_liquor_items", {"items": [{"query": "Lions Pride", "pack_ml": 8000}]})
+    assert res_8000["ok"] is False and res_8000["invalid_pack_ml"] == 8000
+
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "answer_callback_query", fake_answer_cb):
+        # Voice resolves Lions Pride to 750ml x 10 -> must advance cleanly to Black Dog (NOT loop Lions Pride!)
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("resolve_pending_item", {"action": "select", "pack_ml": 750, "quantity": 10}), {"ok": True, "provider": "gemini", "tools": ["resolve_pending_item"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update(msg_u("750ml 10 bottle"))
+            s_adv = get_user_session(1001)
+            assert len(s_adv["draft"]["items"]) == 1 and "LIONS PRIDE" in s_adv["draft"]["items"][0]["display_name"]
+            assert len(s_adv["draft"]["pending_matches"]) == 1 and s_adv["draft"]["pending_matches"][0]["query"] == "Black Dog"
+            assert "Black Dog" in sent_msgs[-1][1]
+
+        # Calling generate_pdf while Black Dog is still pending reports pending_items=1 cleanly
+        ts_chk = webhook_mod.DraftToolSession(get_user_session(1001), catalog["items"])
+        g_res = ts_chk.execute("generate_pdf_and_update_sheet", {})
+        assert g_res["ok"] is False and g_res["pending_items"] == 1
+
+        # Clicking Clear All / pick:skip_all advances cleanly to confirmation summary!
+        webhook_mod.process_telegram_update({
+            "callback_query": {"id": "cb_clearall", "from": {"id": 1001, "first_name": "Owner"}, "message": {"chat": {"id": 1001}, "message_id": 91}, "data": "pick:skip_all"}
+        })
+        assert get_user_session(1001)["draft"]["pending_matches"] == []
+    print("[PASS] Pending queue anti-loop, 8000ML guard, resolve_pending_item & skip_all verified!")
+
     # 7. Verify Flask app.py routes for Vercel
     client = flask_app_mod.app.test_client()
     r1 = client.get("/")

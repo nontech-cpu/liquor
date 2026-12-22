@@ -454,7 +454,10 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
     for idx, c in enumerate(cands[:6]):
         label = f"{c['display_name']} ({c['pack_label']}) - ₹{c['mrp']:.0f}"[:60]
         kb.append([{"text": label, "callback_data": f"pick:{idx}"}])
-    kb.append([{"text": "⏭ Skip This Item", "callback_data": "pick:skip"}])
+    nav_row = [{"text": "⏭ Skip This Item", "callback_data": "pick:skip"}]
+    if len(pending) > 1:
+        nav_row.append({"text": f"🗑 Clear All ({len(pending)})", "callback_data": "pick:skip_all"})
+    kb.append(nav_row)
 
     sess["state"] = "WAIT_PICK"
     save_user_session(user_id, sess)
@@ -652,7 +655,17 @@ def _run_agent_turn(
 
     draft = tool_sess.draft
     prior_pending = list(draft.get("pending_matches") or []) if cur_state == "WAIT_PICK" else []
-    draft["pending_matches"] = list(tool_sess.pending_new) + prior_pending
+    # Deduplicate by normalized brand query so identical items (e.g. Lions Pride) never stack repeatedly
+    merged_pending: list[dict[str, Any]] = []
+    seen_queries: set[str] = set()
+    for p_entry in list(tool_sess.pending_new) + prior_pending:
+        q_key = normalize_text(str(p_entry.get("query") or p_entry.get("raw_line") or ""))
+        if q_key and q_key in seen_queries:
+            continue
+        if q_key:
+            seen_queries.add(q_key)
+        merged_pending.append(p_entry)
+    draft["pending_matches"] = merged_pending
 
     # Priority 1: Pick buttons for ambiguous or unmatched bottles (new first, then remaining prior queue)
     if draft["pending_matches"]:
@@ -1023,9 +1036,20 @@ def _handle_message(msg: dict[str, Any]) -> None:
         tg.send_message(chat_id, "Valid bottle quantity likhein (e.g. `10`) ya button dabayein:")
         return
 
-    if state == "WAIT_PICK" and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-        _run_agent_turn(chat_id, user_id, user, sess, text=text)
-        return
+    if state == "WAIT_PICK":
+        if text.lower() in {"skip", "skip item"}:
+            pending = draft.get("pending_matches", [])
+            if pending:
+                pending.pop(0)
+            _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+            return
+        if text.lower() in {"skip all", "clear pending"}:
+            draft["pending_matches"] = []
+            _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+            return
+        if os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip():
+            _run_agent_turn(chat_id, user_id, user, sess, text=text)
+            return
 
     if state == "WAIT_MANUAL_SEARCH":
         if _nl_text_override(text) and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
@@ -1253,8 +1277,12 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         if not pending:
             _send_confirmation(chat_id, draft)
             return
-        entry = pending.pop(0)
         choice = data.split(":", 1)[1]
+        if choice == "skip_all":
+            draft["pending_matches"] = []
+            _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+            return
+        entry = pending.pop(0)
         if choice != "skip":
             idx = int(choice)
             if 0 <= idx < len(entry["candidates"]):

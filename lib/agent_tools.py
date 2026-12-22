@@ -242,6 +242,20 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {"type": "object", "properties": {}},
     },
     {
+        "name": "resolve_pending_item",
+        "description": "Resolve or skip items currently waiting in `CTX.pending` during variant selection. Call when `CTX.pending` exists and user chooses a pack size (e.g. '750ml 10'), option number, skips current item, or clears pending items ('pending hatao', 'skip all').",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "'select', 'skip_one', or 'clear_all'"},
+                "pack_ml": {"type": "integer", "description": "Chosen pack size in ml (e.g. 750 or 180) for action='select'"},
+                "variant_index": {"type": "integer", "description": "1-based option index for action='select'"},
+                "quantity": {"type": "integer", "description": "Bottle quantity if user gave it"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "load_client_quotation",
         "description": "Fetch and load an existing client's quotation/invoice from memory or Google Sheets into the active session so edits apply cleanly without asking client name again. Call whenever user mentions another client's bill (e.g. 'Mr Rakesh ke bill mein...').",
         "parameters": {
@@ -274,6 +288,7 @@ class DraftToolSession:
             "search_results": None,
         }
         self.pending_new: list[dict[str, Any]] = []
+        self.pending_resolved = False
         self.mutated = False
 
     @property
@@ -302,6 +317,8 @@ class DraftToolSession:
             return self._tool_show_quotation()
         if name == "generate_pdf_and_update_sheet":
             return self._tool_generate_pdf()
+        if name == "resolve_pending_item":
+            return self._tool_resolve_pending(args)
         if name == "load_client_quotation":
             return self._tool_load_client(args)
         if name == "start_new_quotation":
@@ -387,6 +404,14 @@ class DraftToolSession:
                     pack_ml = parsed_pack
                 if qty is None and parsed_qty is not None and parsed_qty > 0:
                     qty = parsed_qty
+
+            if pack_ml is not None and (pack_ml < 50 or pack_ml > 2000):
+                # Never treat invalid volumes like 8000ml as bottle pack sizes
+                return {
+                    "ok": False,
+                    "invalid_pack_ml": pack_ml,
+                    "reason": f"{pack_ml}ml valid liquor bottle size nahi hai (50ml–2000ml hota hai). Kya {pack_ml} discount INR ya bottle quantity hai?",
+                }
 
             match = match_brand_strict(q, self.catalog_items, pack_ml=pack_ml, limit=6)
             status = match["status"]
@@ -591,16 +616,100 @@ class DraftToolSession:
     def _tool_generate_pdf(self) -> dict[str, Any]:
         self._mark_revision_if_completed()
         missing = missing_required_fields(self.draft)
-        if missing or self.pending_new:
+        pending_count = len(self.draft.get("pending_matches") or []) + len(self.pending_new)
+        if missing or pending_count:
             self.ui["queued_generate_pdf"] = True
             return {
                 "ok": False,
                 "ready": False,
                 "missing_required": missing,
-                "pending_items": len(self.pending_new),
+                "pending_items": pending_count,
+                "first_pending": (
+                    (self.draft.get("pending_matches") or self.pending_new)[0].get("raw_line")
+                    if pending_count else None
+                ),
             }
         self.ui["generate_pdf"] = True
         return {"ok": True, "ready": True, "totals": compute_totals(self.draft)}
+
+    def _tool_resolve_pending(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._mark_revision_if_completed()
+        d = self.draft
+        pending = list(d.get("pending_matches") or [])
+        if not pending:
+            return {"ok": False, "reason": "No pending items waiting for selection"}
+
+        action = str(args.get("action") or "skip_one").strip().lower()
+        self.pending_resolved = True
+
+        if action == "clear_all":
+            cleared = len(pending)
+            d["pending_matches"] = []
+            self.updates.append(f"Cleared {cleared} pending item(s)")
+            self.mutated = True
+            return {"ok": True, "cleared": cleared, "remaining_pending": 0}
+
+        entry = pending[0]
+        if action == "skip_one":
+            pending.pop(0)
+            d["pending_matches"] = pending
+            self.updates.append(f"Skipped {entry.get('query') or entry.get('raw_line')}")
+            self.mutated = True
+            return {"ok": True, "skipped": entry.get("raw_line"), "remaining_pending": len(pending)}
+
+        # action == 'select'
+        cands = list(entry.get("candidates") or [])
+        chosen = None
+        v_idx = args.get("variant_index")
+        req_pack = args.get("pack_ml")
+        if v_idx is not None:
+            try:
+                i0 = int(v_idx) - 1
+                if 0 <= i0 < len(cands):
+                    chosen = dict(cands[i0])
+            except (TypeError, ValueError):
+                chosen = None
+        if chosen is None and req_pack is not None:
+            try:
+                p_int = int(req_pack)
+                for c in cands:
+                    if int(c.get("pack_size") or 0) == p_int:
+                        chosen = dict(c)
+                        break
+            except (TypeError, ValueError):
+                chosen = None
+        if chosen is None and len(cands) == 1:
+            chosen = dict(cands[0])
+
+        if chosen is None:
+            avail = [f"{c['display_name']} ({c['pack_label']})" for c in cands[:5]]
+            return {"ok": False, "reason": "Requested option not in pending candidates", "available_options": avail}
+
+        pending.pop(0)
+        qty = args.get("quantity") or entry.get("quantity")
+        if qty is not None and int(qty) > 0:
+            chosen["quantity"] = int(qty)
+            d.setdefault("items", []).append(chosen)
+            d["pending_matches"] = pending
+            recalc_percent_discount(d)
+            self.updates.append(f"+ {chosen['display_name']} ({chosen['pack_label']}) x{chosen['quantity']}")
+            self.mutated = True
+            return {"ok": True, "added": chosen["display_name"], "quantity": chosen["quantity"], "remaining_pending": len(pending)}
+
+        # Chosen variant without qty -> move cleanly to need_qty
+        pending.insert(0, {
+            "raw_line": entry.get("raw_line", chosen["display_name"]),
+            "query": entry.get("query", chosen["display_name"]),
+            "pack_ml": int(chosen.get("pack_size") or 0),
+            "quantity": None,
+            "status": "need_qty",
+            "selected": chosen,
+            "candidates": [chosen],
+            "available_packs": entry.get("available_packs", []),
+        })
+        d["pending_matches"] = pending
+        self.mutated = True
+        return {"ok": True, "selected_variant": chosen["display_name"], "status": "need_qty", "remaining_pending": len(pending)}
 
     def _tool_load_client(self, args: dict[str, Any]) -> dict[str, Any]:
         client_q = str(args.get("client_name") or "").strip()

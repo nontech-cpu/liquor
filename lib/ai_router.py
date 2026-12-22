@@ -58,7 +58,8 @@ _AGENT_SYSTEM_PROMPT = (
     "1. Understand natural Hindi, Hinglish, and English commands. Execute them directly using your tools.\n"
     "2. Call one or multiple tools together in one turn when needed:\n"
     "   - Set/edit client, event, venue, date, doc type -> `update_quotation_info`\n"
-    "   - Add bottles -> `add_liquor_items` (convert '1L'/'1 liter' -> pack_ml=1000. IMPORTANT: set `quantity` ONLY if user stated a bottle count; omit `quantity` if not stated!)\n"
+    "   - Add bottles -> `add_liquor_items` (convert '1L'/'1 liter' -> pack_ml=1000. Only use valid liquor packs 50-2000ml. IMPORTANT: set `quantity` ONLY if user stated a bottle count; omit `quantity` if not stated!)\n"
+    "   - If `CTX.pending` has items waiting for selection and user picks size/option ('750ml 10', 'first', 'skip', 'sab hatao') -> call `resolve_pending_item` instead of re-adding duplicate items!\n"
     "   - Change qty or delete item by index (#1, #2) or name -> `modify_or_remove_items`\n"
     "   - Set/replace/clear discount (INR or %), transport, marketing -> `set_charges` "
     "(e.g. '30000 instead of 20000' -> discount_inr=30000; '10% off' -> discount_percent=10)\n"
@@ -67,7 +68,7 @@ _AGENT_SYSTEM_PROMPT = (
     "   - User asks to show/preview/repeat quotation ('quotation dikhao', 'summary', 'wapis quotation do', 'pura quotation dikhao') -> `show_quotation`\n"
     "   - User asks to generate/confirm/re-issue PDF -> apply edits FIRST + call `generate_pdf_and_update_sheet`\n"
     "   - Call `start_new_quotation` ONLY on explicit reset ('start fresh', 'naya bill shuru karo', '/new'). NEVER call it on 'wapis quotation do' or 'bura/pura quotation do'!\n"
-    "3. NEVER invent MRPs, brand names, pack sizes, or totals — rely strictly on tool results.\n"
+    "3. NEVER invent MRPs, brand names, bogus pack sizes (like 8000ml), or totals — ask briefly if a bare number like '8000' is unclear (discount vs qty).\n"
     "4. Only decline unmistakably unrelated non-business chatter (jokes, weather, cricket, code). "
     "If input is unclear while a draft is open, respond helpfully in 1-2 Hindi/English lines about the active draft."
 )
@@ -111,6 +112,15 @@ def compact_context(
     for ck in ("discount", "discount_percent", "transportation", "marketing_cost"):
         if float(d.get(ck) or 0) > 0:
             snap[ck] = d[ck]
+    if d.get("pending_matches"):
+        snap["pending"] = [
+            {
+                "idx": i + 1,
+                "query": p.get("query") or p.get("raw_line"),
+                "options": [f"{c.get('display_name')} ({c.get('pack_label')})" for c in (p.get("candidates") or [])[:4]],
+            }
+            for i, p in enumerate(d["pending_matches"][:4])
+        ]
 
     ctx: dict[str, Any] = {
         "today": datetime.now(IST).strftime("%d-%b-%Y"),
@@ -169,9 +179,10 @@ def _transcribe_gemini_audio(api_key: str, audio_bytes: bytes, mime_type: str = 
     """Primary STT: Gemini hears Indian Hindi/Hinglish/English code-switching natively."""
     prompt = (
         "Transcribe this Indian Hindi/Hinglish/English voice note verbatim in Roman script for a liquor quotation bot "
-        "(common domain words: quotation, invoice, show, dikhao, update, discount, percent, transport, client, venue, "
-        "date, Lions Pride, Blenders Pride, 100 Pipers, Budweiser, Corona, Jodhpur, Jaipur, PDF, generate). "
-        "Do not translate Hindi to unrelated English. Output ONLY the spoken words (empty if silence/noise):"
+        "(common words & pack sizes: quotation, invoice, show, dikhao, update, discount, percent, transport, client, venue, "
+        "date, 750ml, 375ml, 180ml, 330ml, 500ml, 150ml, 1000ml, Lions Pride, Blenders Pride, Black Dog, 100 Pipers, "
+        "Budweiser, Corona, Jodhpur, Jaipur, PDF, banao, generate, skip). "
+        "Never drop trailing digits in bottle sizes (e.g. '750ml' not '75ml'). Output ONLY spoken words:"
     )
     payload = {
         "contents": [{
