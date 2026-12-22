@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
 import app as flask_app_mod
 import lib.ai_router as ai_mod
 import lib.webhook_handler as webhook_mod
-from lib.brand_matcher import parse_and_match_lines
+from lib.brand_matcher import parse_and_match_lines, search_brands
 from lib.iems_sync import export_pricelist_excel_bytes, fetch_iems_items
 from lib.pdf_reportlab import compute_totals, format_inr, generate_pdf_bytes, number_to_words_inr
 from lib.storage import clear_user_session, get_pricelist
@@ -183,11 +183,11 @@ def run_tests():
         assert len(ai_calls) == 0, "Tier-0 off-topic guard should spend 0 AI tokens!"
         assert "Sirf Swaroop Singh Bhati" in sent_msgs[-1][1]
 
-    # 6b. Voice > 90s rejected locally with 0 AI calls
+    # 6b. Voice > MAX_VOICE_SECONDS rejected locally with 0 AI calls
     with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
-         patch.object(webhook_mod.tg, "download_file_bytes", side_effect=AssertionError("Should not download >90s")):
-        webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v1", "duration": 120, "file_size": 50000}}})
-        assert "max `90 sec`" in sent_msgs[-1][1]
+         patch.object(webhook_mod.tg, "download_file_bytes", side_effect=AssertionError("Should not download oversize voice")):
+        webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v1", "duration": ai_mod.MAX_VOICE_SECONDS + 10, "file_size": 50000}}})
+        assert f"max `{ai_mod.MAX_VOICE_SECONDS} sec`" in sent_msgs[-1][1]
 
     # 6c. Voice Note 1 via Gemini (missing Event Venue) -> asks ONLY Venue -> Voice Note 2 via Groq Fallback (Gemini 429) remembers draft & shows Confirmation!
     def fake_gemini(api_key, ctx_json, text=None, audio_bytes=None, mime_type="audio/ogg"):
@@ -240,6 +240,50 @@ def run_tests():
             assert "Budweiser Premium International Beer" in sent_msgs[-1][1]
             assert "CORONA EXTRA SUPER PREMIUM BEER" in sent_msgs[-1][1]
     print("[PASS] Voice Gemini->Groq fallback, token-optimized context continuity & guardrails verified!")
+
+    # 6d. Verify no false positive on "Sprite 750ml", stale pending_matches cleared on new voice note, % discount & qty update!
+    assert search_brands("Sprite", catalog["items"], pack_ml=750, limit=6) == [], "Unrelated 'Sprite 750ml' must not match random bottles!"
+    lions_hits = search_brands("Lions Pride", catalog["items"], pack_ml=750, limit=6)
+    assert lions_hits and "LIONS PRIDE" in lions_hits[0]["display_name"], lions_hits
+
+    clear_user_session(1001)
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")):
+        # Voice note 1: misheard brand leaves a pending not_found match
+        def fake_gemini_misheard(*a, **kw):
+            return {
+                "intent": "quotation_update",
+                "transcript": "Sprite 750ml 10",
+                "billed_to": "Test Client",
+                "event_name": "Wedding",
+                "event_venue": "Jaipur",
+                "event_date": "25-Dec-2026",
+                "items_add": [{"query": "Sprite", "pack_ml": 750, "quantity": 10}],
+                "items_update_qty": [],
+                "items_remove": [],
+            }
+        with patch.object(ai_mod, "_call_gemini", fake_gemini_misheard):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v4", "duration": 5, "file_size": 8000}}})
+            assert "Sprite" in sent_msgs[-1][1]
+
+        # Voice note 2: user retries cleanly with "Lions Pride 750ml 10 aur 10% discount"; old Sprite must NOT repeat!
+        def fake_gemini_lions(*a, **kw):
+            return {
+                "intent": "quotation_update",
+                "transcript": "Lions Pride 750ml 10 aur 10 percent discount",
+                "items_add": [{"query": "Lions Pride", "pack_ml": 750, "quantity": 10}],
+                "items_update_qty": [],
+                "items_remove": [],
+                "discount_percent": 10,
+            }
+        with patch.object(ai_mod, "_call_gemini", fake_gemini_lions):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v5", "duration": 6, "file_size": 9000}}})
+            recent_block = "\n".join(m[1] for m in sent_msgs[-2:])
+            assert "Suna:" in recent_block and "Lions Pride 750ml 10 aur 10 percent discount" in recent_block
+            assert "LIONS PRIDE" in recent_block
+            assert "Sprite" not in sent_msgs[-1][1], "Stale pending match repeated!"
+            assert "₹815" in sent_msgs[-1][1], sent_msgs[-1][1]  # 10% of (815 * 10 = 8150) = 815!
+    print("[PASS] False-positive filter, stale pending reset, transcript echo & % discount verified!")
 
     # 7. Verify Flask app.py routes for Vercel
     client = flask_app_mod.app.test_client()

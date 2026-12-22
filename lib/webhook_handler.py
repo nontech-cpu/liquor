@@ -72,6 +72,7 @@ def _new_draft() -> dict[str, Any]:
         "event_date": "",
         "items": [],
         "discount": 0.0,
+        "discount_percent": 0.0,
         "transportation": 0.0,
         "marketing_cost": 0.0,
         "pending_matches": [],
@@ -79,6 +80,24 @@ def _new_draft() -> dict[str, Any]:
         "asked_charges": False,
         "skipped_fields": [],
     }
+
+
+def _recalc_percent_discount(draft: dict[str, Any]) -> None:
+    """Keeps INR `discount` synced when a percentage discount is active."""
+    pct = float(draft.get("discount_percent") or 0)
+    if pct > 0:
+        gross = sum(float(it["mrp"]) * int(it["quantity"]) for it in draft.get("items", []))
+        draft["discount"] = round(gross * pct / 100.0, 2)
+
+
+def _nl_text_override(text: str) -> bool:
+    """Detects natural-language charge/edit commands inside step-by-step item entry."""
+    return bool(re.search(
+        r"\b(discount|transport|transportation|marketing|percent|client|billed|venue|date|event|"
+        r"remove|hata|hatao|delete|change|update|kar\s*do|laga|lagao|pdf|banao|confirm|cancel|invoice)\b|%",
+        text or "",
+        re.IGNORECASE,
+    ))
 
 
 def _record_turn(sess: dict[str, Any], user_msg: str, bot_msg: str) -> None:
@@ -221,20 +240,48 @@ def _send_confirmation(chat_id: int, draft: dict[str, Any], message_id: int | No
         tg.send_message(chat_id, text, reply_markup=kb)
 
 
-def _send_cart_and_continue(chat_id: int, user_id: int, sess: dict[str, Any]) -> None:
-    """Shows current items cart and lets user type more brands OR click Done -> Charges."""
+def _send_cart_and_continue(chat_id: int, user_id: int, sess: dict[str, Any], header_note: str = "") -> None:
+    """Shows saved context + current items cart and lets user add more brands/charges OR click Done."""
     draft = sess["draft"]
+    _recalc_percent_discount(draft)
     items = draft.get("items", [])
     sess["state"] = "ASK_ITEMS"
     save_user_session(user_id, sess)
 
-    lines = [f"🛒 *Added Items ({len(items)}):*"]
+    lines: list[str] = []
+    if header_note:
+        lines.append(header_note)
+
+    meta_parts: list[str] = []
+    if draft.get("billed_to"):
+        meta_parts.append(f"👤 {draft['billed_to']}")
+    if draft.get("event_name"):
+        meta_parts.append(f"🎪 {draft['event_name']}")
+    if draft.get("event_date"):
+        meta_parts.append(f"📅 {draft['event_date']}")
+    if meta_parts:
+        lines.append(" | ".join(meta_parts))
+
+    lines.append(f"🛒 *Added Items ({len(items)}):*")
     for i, it in enumerate(items, start=1):
         amt = float(it["mrp"]) * int(it["quantity"])
         lines.append(f"{i}. *{it['display_name']}* (`{it['pack_label']}`) × `{it['quantity']}` = {format_inr(amt)}")
 
+    totals = compute_totals(draft)
+    ch_parts: list[str] = []
+    if totals["discount"] > 0:
+        pct = float(draft.get("discount_percent") or 0)
+        pct_lbl = f" ({pct:g}%)" if pct > 0 else ""
+        ch_parts.append(f"Discount{pct_lbl}: -{format_inr(totals['discount'])}")
+    if totals["transport"] > 0:
+        ch_parts.append(f"Transport: +{format_inr(totals['transport'])}")
+    if totals["marketing"] > 0:
+        ch_parts.append(f"Marketing: +{format_inr(totals['marketing'])}")
+    if ch_parts:
+        lines.append("🧾 " + " | ".join(ch_parts) + f" → *Net: {format_inr(totals['total'])}*")
+
     lines.append(
-        "\n➕ *Aur item add karne ke liye* brand likhein (e.g. `100 pipers 750ml 12`),\n"
+        "\n➕ *Aur item ya discount/charges* bol/likh sakte hain (e.g. `lions 750ml 10`, `10% discount`),\n"
         "ya neeche *Done / Next* button dabayein:"
     )
     kb = {
@@ -287,11 +334,16 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
 
 def _apply_charges_text(draft: dict[str, Any], text: str) -> None:
     low = text.lower()
-    if any(k in low for k in ("discount", "transport", "marketing")):
+    if any(k in low for k in ("discount", "transport", "marketing", "%", "percent")):
+        m_dpct = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s*(?:discount|off)?", low)
         m_d = re.search(r"discount\s*[:=]?\s*(\d+(?:\.\d+)?)", low)
         m_t = re.search(r"transport(?:ation)?\s*[:=]?\s*(\d+(?:\.\d+)?)", low)
         m_m = re.search(r"marketing(?:\s*cost)?\s*[:=]?\s*(\d+(?:\.\d+)?)", low)
-        if m_d:
+        if m_dpct:
+            draft["discount_percent"] = float(m_dpct.group(1))
+            _recalc_percent_discount(draft)
+        elif m_d:
+            draft["discount_percent"] = 0.0
             draft["discount"] = float(m_d.group(1))
         if m_t:
             draft["transportation"] = float(m_t.group(1))
@@ -300,6 +352,7 @@ def _apply_charges_text(draft: dict[str, Any], text: str) -> None:
     else:
         nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", text)]
         if len(nums) >= 1:
+            draft["discount_percent"] = 0.0
             draft["discount"] = nums[0]
         if len(nums) >= 2:
             draft["transportation"] = nums[1]
@@ -365,6 +418,7 @@ def _apply_ai_result(
     sess: dict[str, Any],
     ai_res: dict[str, Any],
     user_label: str,
+    is_voice: bool = False,
 ) -> None:
     if not ai_res.get("ok"):
         if ai_res.get("reason") == "no_keys":
@@ -376,17 +430,18 @@ def _apply_ai_result(
     data = ai_res["data"]
     intent = data.get("intent")
     draft = sess.setdefault("draft", _new_draft())
+    heard_line = f"🎤 *Suna:* _{user_label}_\n" if is_voice and user_label and user_label != "(voice)" else ""
 
     if intent == "out_of_scope":
         reply = data.get("reply") or "Sirf Swaroop Singh Bhati liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye message karein."
         _record_turn(sess, user_label, reply)
         save_user_session(user_id, sess)
-        tg.send_message(chat_id, reply)
+        tg.send_message(chat_id, f"{heard_line}{reply}")
         return
 
     if intent == "cancel":
         clear_user_session(user_id)
-        tg.send_message(chat_id, "❌ Current draft cancel ho gaya. Naya shuru karne ke liye `/new` likhein.")
+        tg.send_message(chat_id, f"{heard_line}❌ Current draft cancel ho gaya. Naya shuru karne ke liye `/new` likhein.")
         return
 
     if intent == "search":
@@ -395,9 +450,9 @@ def _apply_ai_result(
         matches = parse_and_match_lines(q, catalog.get("items", []))
         cands = matches[0]["candidates"] if matches else search_brands(q, catalog.get("items", []), limit=6)
         if not cands:
-            tg.send_message(chat_id, f"Koi match nahi mila for `{q}`.")
+            tg.send_message(chat_id, f"{heard_line}Koi match nahi mila for `{q}`.")
             return
-        lines = [f"🔍 *Results for `{q}`:*"]
+        lines = [f"{heard_line}🔍 *Results for `{q}`:*"]
         for i, c in enumerate(cands[:6], start=1):
             lines.append(f"{i}. *{c['display_name']}* (`{c['pack_label']}`) → *₹{c['mrp']:.2f}*")
         reply = "\n".join(lines)
@@ -410,7 +465,7 @@ def _apply_ai_result(
         if not _next_missing_field(draft) and not draft.get("pending_matches"):
             _execute_pdf_and_sheet(chat_id, user_id, user, draft)
         else:
-            _prompt_next_missing_or_confirm(chat_id, user_id, sess, "Pehle baki details poori karein:")
+            _prompt_next_missing_or_confirm(chat_id, user_id, sess, f"{heard_line}Pehle baki details poori karein:")
         return
 
     # Merge quotation_update / clarify deltas into active draft
@@ -429,15 +484,16 @@ def _apply_ai_result(
             draft[fld] = val.strip()
             updates_summary.append(f"{lbl}: {val.strip()}")
 
-    for ch_k, ch_lbl in [
-        ("discount", "Discount"),
-        ("transportation", "Transport"),
-        ("marketing_cost", "Marketing"),
-    ]:
-        val = data.get(ch_k)
-        if val is not None:
-            draft[ch_k] = max(0.0, float(val))
-            updates_summary.append(f"{ch_lbl}: ₹{draft[ch_k]:,.0f}")
+    # Update quantity of existing items
+    for u_req in data.get("items_update_qty") or []:
+        uq_norm = normalize_text(str(u_req.get("query") or ""))
+        new_qty = max(1, int(u_req.get("quantity") or 1))
+        if not uq_norm:
+            continue
+        for it in draft.get("items", []):
+            if uq_norm in normalize_text(it["display_name"]):
+                it["quantity"] = new_qty
+                updates_summary.append(f"{it['display_name']} qty={new_qty}")
 
     # Remove items requested
     for rem_q in data.get("items_remove") or []:
@@ -450,9 +506,10 @@ def _apply_ai_result(
             updates_summary.append(f"Removed: {rem_q}")
 
     # Add items via deterministic RSBCL matcher (0 AI tokens for catalog!)
+    # Reset stale pending_matches so abandoned pick prompts never repeat on a fresh command.
     catalog = get_pricelist()
     cat_items = catalog.get("items", [])
-    ambiguous: list[dict[str, Any]] = list(draft.get("pending_matches") or [])
+    ambiguous: list[dict[str, Any]] = []
     for item_req in data.get("items_add") or []:
         q = str(item_req.get("query") or "").strip()
         if not q:
@@ -486,12 +543,39 @@ def _apply_ai_result(
                 "quantity": qty, "status": "ambiguous", "selected": None, "candidates": cands,
             })
 
+    # Charges & Discounts (compute % discount after item deltas so gross is current)
+    if data.get("discount_percent") is not None:
+        pct = max(0.0, float(data["discount_percent"]))
+        draft["discount_percent"] = pct
+        _recalc_percent_discount(draft)
+        updates_summary.append(f"Discount: {pct:g}% (₹{draft['discount']:,.0f})")
+    elif data.get("discount") is not None:
+        draft["discount_percent"] = 0.0
+        draft["discount"] = max(0.0, float(data["discount"]))
+        updates_summary.append(f"Discount: ₹{draft['discount']:,.0f}")
+    else:
+        _recalc_percent_discount(draft)
+
+    for ch_k, ch_lbl in [
+        ("transportation", "Transport"),
+        ("marketing_cost", "Marketing"),
+    ]:
+        val = data.get(ch_k)
+        if val is not None:
+            draft[ch_k] = max(0.0, float(val))
+            updates_summary.append(f"{ch_lbl}: ₹{draft[ch_k]:,.0f}")
+
     draft["pending_matches"] = ambiguous
     save_user_session(user_id, sess)
 
     if ambiguous:
         _record_turn(sess, user_label, "Pick variant")
         save_user_session(user_id, sess)
+        if heard_line or updates_summary:
+            note_parts = [heard_line.strip()] if heard_line.strip() else []
+            if updates_summary:
+                note_parts.append(f"✅ *Updated:* {', '.join(updates_summary[:5])}")
+            tg.send_message(chat_id, "\n".join(note_parts))
         _process_next_ambiguous_or_confirm(chat_id, user_id, sess)
         return
 
@@ -499,10 +583,10 @@ def _apply_ai_result(
         reply = str(data["reply"])
         _record_turn(sess, user_label, reply)
         save_user_session(user_id, sess)
-        tg.send_message(chat_id, reply)
+        tg.send_message(chat_id, f"{heard_line}{reply}")
         return
 
-    prefix = f"✅ *Updated:* {', '.join(updates_summary[:5])}" if updates_summary else ""
+    prefix = f"{heard_line}✅ *Updated:* {', '.join(updates_summary[:5])}" if updates_summary else heard_line.strip()
     _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix=prefix)
 
 
@@ -551,8 +635,8 @@ def _handle_voice(msg: dict[str, Any]) -> None:
         audio_bytes=audio_bytes,
         mime_type=mime_type,
     )
-    transcript = ai_res.get("transcript") or "(voice)"
-    _apply_ai_result(chat_id, user_id, user, sess, ai_res, transcript)
+    transcript = str(ai_res.get("transcript") or "(voice)").strip()
+    _apply_ai_result(chat_id, user_id, user, sess, ai_res, transcript, is_voice=True)
 
 
 def _handle_message(msg: dict[str, Any]) -> None:
@@ -762,9 +846,14 @@ def _handle_message(msg: dict[str, Any]) -> None:
                 chat_id,
                 "Ab agar koi *Discount, Transportation, ya Marketing Cost* hai toh likhein:\n"
                 "`Discount, Transportation, Marketing`\n"
-                "_(Example: `64800, 0, 0` ya `Discount 64800`)_",
+                "_(Example: `64800, 0, 0` ya `Discount 64800` ya `10% discount`)_",
                 reply_markup={"inline_keyboard": [[{"text": "No Extra Charges (₹0)", "callback_data": "charges:none"}]]},
             )
+            return
+
+        if _nl_text_override(text) and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
+            ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text)
+            _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
             return
 
         catalog = get_pricelist()
@@ -784,6 +873,11 @@ def _handle_message(msg: dict[str, Any]) -> None:
 
         draft["pending_matches"] = ambiguous
         _process_next_ambiguous_or_confirm(chat_id, user_id, sess)
+        return
+
+    if state == "WAIT_PICK" and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
+        ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text)
+        _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
         return
 
     if state == "WAIT_MANUAL_SEARCH":
@@ -824,6 +918,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
         m = re.search(r"(\d+)", text)
         if idx is not None and 0 <= idx < len(draft["items"]) and m and int(m.group(1)) > 0:
             draft["items"][idx]["quantity"] = int(m.group(1))
+            _recalc_percent_discount(draft)
             sess["state"] = "CONFIRM"
             save_user_session(user_id, sess)
             _send_confirmation(chat_id, draft)
@@ -836,6 +931,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
         m = re.search(r"(\d+(?:\.\d+)?)", text)
         if idx is not None and 0 <= idx < len(draft["items"]) and m and float(m.group(1)) >= 0:
             draft["items"][idx]["mrp"] = round(float(m.group(1)), 2)
+            _recalc_percent_discount(draft)
             sess["state"] = "CONFIRM"
             save_user_session(user_id, sess)
             _send_confirmation(chat_id, draft)
@@ -944,6 +1040,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         return
 
     if data == "charges:none":
+        draft["discount_percent"] = 0.0
         draft["discount"] = 0.0
         draft["transportation"] = 0.0
         draft["marketing_cost"] = 0.0

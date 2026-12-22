@@ -21,29 +21,31 @@ import httpx
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-MAX_VOICE_SECONDS = int(os.getenv("MAX_VOICE_SECONDS", "90") or "90")
+MAX_VOICE_SECONDS = int(os.getenv("MAX_VOICE_SECONDS", "120") or "120")
 MAX_VOICE_BYTES = 2 * 1024 * 1024  # 2 MB cap
 
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest")
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-flash-latest")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
+GROQ_STT_MODELS = ("whisper-large-v3", "whisper-large-v3-turbo")
 GROQ_CHAT_MODELS = ("qwen/qwen3.8-27b", "openai/gpt-oss-20b")
 
 _SYSTEM_PROMPT = (
     "You are a strict JSON extractor for SWAROOP SINGH BHATI liquor quotations (Jaipur, India).\n"
     "RULES:\n"
-    "1. Languages: ONLY Hindi/Hinglish and English. Any other language or non-business/unrelated talk -> intent='out_of_scope'.\n"
-    "2. Domain: Only client/event details, liquor brands/pack ml/qty, discount/transport/marketing charges, quotation/invoice type, price lookup, sheet/PDF.\n"
-    "3. Be ultra-concise. `reply` max 1-2 short lines in user's language (Hindi/English). Never invent MRPs.\n"
-    "4. Respect current `state` and `recent` turns for edits/additions/removals (e.g. 'discount hata do' -> discount=0, 'remove corona' -> items_remove=['corona']).\n"
-    "5. Output ONLY valid JSON with keys:\n"
+    "1. Languages: ONLY Hindi/Hinglish and English. Other languages or off-topic talk -> intent='out_of_scope'.\n"
+    "2. Domain: Only client/event details, liquor brands/pack ml/qty, discount (flat INR or %), transport/marketing charges, quotation/invoice type, price lookup, sheet/PDF.\n"
+    "3. Audio Hinglish accuracy: Write exact heard words in `transcript`. Match phonetic liquor brands accurately (e.g. Lions Pride, Blenders Pride, Royal Stag, McDowells, Old Monk, 100 Pipers, Budweiser, Corona, Hoegaarden, 1800 Tequila, Absolut, Jack Daniels, Magic Moments, Signature, Black Dog, Bacardi, Kingfisher).\n"
+    "4. Context memory: Respect `state` and `recent` turns. Use `items_add` for new items, `items_update_qty` to change existing item qty, `items_remove` to delete, `discount` for flat INR (0 to remove), `discount_percent` for % discount (e.g. '10% discount' -> discount_percent=10).\n"
+    "5. Keep `reply` <= 1-2 short Hindi/English lines. Never invent MRPs. Output ONLY valid JSON:\n"
     "intent ('quotation_update'|'search'|'confirm_pdf'|'cancel'|'out_of_scope'|'clarify'), "
-    "doc_title ('QUOTATION'|'INVOICE'|null), billed_to (str|null), event_name (str|null), "
+    "transcript (str|null), doc_title ('QUOTATION'|'INVOICE'|null), billed_to (str|null), event_name (str|null), "
     "event_venue (str|null), event_date (str|null), "
-    "items_add ([{query:str, pack_ml:int|null, quantity:int}]), items_remove ([str]), "
-    "discount (number|null), transportation (number|null), marketing_cost (number|null), "
+    "items_add ([{query:str, pack_ml:int|null, quantity:int}]), "
+    "items_update_qty ([{query:str, quantity:int}]), items_remove ([str]), "
+    "discount (number|null), discount_percent (number|null), transportation (number|null), marketing_cost (number|null), "
     "search_query (str|null), reply (str|null)."
 )
 
@@ -51,6 +53,7 @@ _GEMINI_SCHEMA = {
     "type": "OBJECT",
     "properties": {
         "intent": {"type": "STRING", "enum": ["quotation_update", "search", "confirm_pdf", "cancel", "out_of_scope", "clarify"]},
+        "transcript": {"type": "STRING", "nullable": True},
         "doc_title": {"type": "STRING", "nullable": True},
         "billed_to": {"type": "STRING", "nullable": True},
         "event_name": {"type": "STRING", "nullable": True},
@@ -68,8 +71,20 @@ _GEMINI_SCHEMA = {
                 "required": ["query", "quantity"],
             },
         },
+        "items_update_qty": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": {"type": "STRING"},
+                    "quantity": {"type": "INTEGER"},
+                },
+                "required": ["query", "quantity"],
+            },
+        },
         "items_remove": {"type": "ARRAY", "items": {"type": "STRING"}},
         "discount": {"type": "NUMBER", "nullable": True},
+        "discount_percent": {"type": "NUMBER", "nullable": True},
         "transportation": {"type": "NUMBER", "nullable": True},
         "marketing_cost": {"type": "NUMBER", "nullable": True},
         "search_query": {"type": "STRING", "nullable": True},
@@ -109,7 +124,7 @@ def compact_context(draft: dict[str, Any] | None, history: list[dict[str, str]] 
             snap[k] = d[k]
     if d.get("items"):
         snap["items"] = [f"{it.get('display_name')} {it.get('pack_label')} x{it.get('quantity')}" for it in d["items"]]
-    for ck in ("discount", "transportation", "marketing_cost"):
+    for ck in ("discount", "discount_percent", "transportation", "marketing_cost"):
         if float(d.get(ck) or 0) > 0:
             snap[ck] = d[ck]
 
@@ -139,6 +154,7 @@ def _parse_json_safe(raw: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("AI response is not a JSON object")
     data.setdefault("items_add", [])
+    data.setdefault("items_update_qty", [])
     data.setdefault("items_remove", [])
     data.setdefault("intent", "clarify")
     return data
@@ -201,26 +217,35 @@ def _call_gemini(
 
 def _transcribe_groq_whisper(api_key: str, audio_bytes: bytes, filename: str = "voice.ogg") -> str:
     prompt_hint = (
-        "Hindi and English liquor quotation. Brands: Budweiser, Corona, Hoegaarden, "
-        "100 Pipers, Jack Daniels, 1800 Tequila, Absolut, Blenders Pride, Jaipur, Jodhpur, ml, nip, pint, quart, discount."
+        "Hindi and English liquor quotation. Brands: Lions Pride, Blenders Pride, Royal Stag, McDowells, "
+        "Old Monk, 100 Pipers, Budweiser, Corona, Hoegaarden, 1800 Tequila, Absolut, Jack Daniels, "
+        "Magic Moments, Signature, Antiquity, Black Dog, Bacardi, Kingfisher, ml, nip, pint, quart, discount, percent."
     )
+    last_err: Exception | None = None
     with _http_client(25.0) as c:
-        resp = c.post(
-            GROQ_STT_URL,
-            headers={"Authorization": f"Bearer {api_key}"},
-            data={
-                "model": "whisper-large-v3-turbo",
-                "prompt": prompt_hint,
-                "temperature": "0",
-                "response_format": "json",
-            },
-            files={"file": (filename, audio_bytes, "audio/ogg")},
-        )
-        resp.raise_for_status()
-        text = (resp.json().get("text") or "").strip()
-    if not text:
-        raise RuntimeError("Groq Whisper returned empty transcript")
-    return text
+        for stt_model in GROQ_STT_MODELS:
+            try:
+                resp = c.post(
+                    GROQ_STT_URL,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    data={
+                        "model": stt_model,
+                        "prompt": prompt_hint,
+                        "temperature": "0",
+                        "response_format": "json",
+                    },
+                    files={"file": (filename, audio_bytes, "audio/ogg")},
+                )
+                if resp.status_code in (400, 404, 503):
+                    last_err = RuntimeError(f"{stt_model}: {resp.status_code}")
+                    continue
+                resp.raise_for_status()
+                text = (resp.json().get("text") or "").strip()
+                if text:
+                    return text
+            except Exception as exc:
+                last_err = exc
+    raise RuntimeError(f"Groq Whisper failed: {last_err}")
 
 
 def _call_groq_extract(api_key: str, context_json: str, text: str) -> dict[str, Any]:
@@ -287,11 +312,12 @@ def route_ai_extract(
 
     errors: list[str] = []
 
-    # 1. Primary: Gemini 2.5 Flash
+    # 1. Primary: Gemini 3.5 Flash-Lite
     if gemini_key and "PASTE" not in gemini_key:
         try:
             data = _call_gemini(gemini_key, ctx_json, text=text, audio_bytes=audio_bytes, mime_type=mime_type)
-            return {"ok": True, "provider": "gemini", "transcript": text or "", "data": data}
+            heard = str(data.get("transcript") or text or "").strip()
+            return {"ok": True, "provider": "gemini", "transcript": heard, "data": data}
         except Exception as exc:
             errors.append(f"gemini:{exc}")
 
