@@ -514,68 +514,78 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
     if not draft.get("items"):
         tg.send_message(chat_id, "⚠️ Kam se kam 1 item add karein before generating PDF.")
         return
-    if msg_id is not None:
-        tg.edit_message_text(chat_id, msg_id, "⏳ Design #3 PDF generate aur Google Sheet update ho rahi hai...", parse_mode="")
-    else:
-        tg.send_message(chat_id, "⏳ Design #3 PDF generate aur Google Sheet update ho rahi hai...", parse_mode="")
-
-    if draft.pop("_is_revision", False) and draft.get("doc_no"):
-        draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
-    elif not draft.get("doc_no"):
-        draft["doc_no"] = next_doc_no(str(draft.get("doc_title") or "QUOTATION"))
-
-    pdf_bytes = generate_pdf_bytes(draft)
-    safe_client = "".join(c if c.isalnum() or c in " -_" else "_" for c in str(draft.get("billed_to") or "Client")).strip()
-    filename = f"{draft['doc_no']}_{safe_client[:28]}.pdf"
-
-    totals = compute_totals(draft)
-    created_by = f"{user.get('first_name', '')} ({user_id})".strip()
-
-    sheet_status = ""
-    kb_rows: list[list[dict[str, str]]] = []
     try:
-        sres = log_order_to_sheet(draft, created_by=created_by)
-        if sres.get("ok") and sres.get("sheet_url"):
-            s_url = sres["sheet_url"]
-            tag = "🆕 Google Sheet auto-created & order logged!" if sres.get("created_now") else "📊 Google Sheet updated!"
-            sheet_status = f"\n{tag}\n{s_url}"
-            kb_rows.append([{"text": "📊 Open Google Sheet", "url": s_url}])
-        elif sres.get("ok") and sres.get("local_path"):
-            sheet_status = "\n📊 Saved to local Sheet (local_orders_preview.xlsx — /sheet bhej kar download karein)"
-        elif not sres.get("skipped"):
-            sheet_status = f"\n⚠️ Sheet log error: {sres.get('error')}"
+        if msg_id is not None:
+            tg.edit_message_text(chat_id, msg_id, "⏳ Design #3 PDF generate aur Google Sheet update ho rahi hai...", parse_mode="")
+        else:
+            tg.send_message(chat_id, "⏳ Design #3 PDF generate aur Google Sheet update ho rahi hai...", parse_mode="")
+    except Exception:
+        pass
+
+    try:
+        if draft.pop("_is_revision", False) and draft.get("doc_no"):
+            draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
+        elif not draft.get("doc_no"):
+            draft["doc_no"] = next_doc_no(str(draft.get("doc_title") or "QUOTATION"))
+
+        pdf_bytes = generate_pdf_bytes(draft)
+        safe_client = "".join(c if c.isalnum() or c in " -_" else "_" for c in str(draft.get("billed_to") or "Client")).strip()
+        filename = f"{draft['doc_no']}_{safe_client[:28]}.pdf"
+
+        totals = compute_totals(draft)
+        created_by = f"{user.get('first_name', '')} ({user_id})".strip()
+
+        sheet_status = ""
+        kb_rows: list[list[dict[str, str]]] = []
+        try:
+            sres = log_order_to_sheet(draft, created_by=created_by)
+            if sres.get("ok") and sres.get("sheet_url"):
+                s_url = sres["sheet_url"]
+                tag = "🆕 Google Sheet auto-created & order logged!" if sres.get("created_now") else "📊 Google Sheet updated!"
+                sheet_status = f"\n{tag}\n{s_url}"
+                kb_rows.append([{"text": "📊 Open Google Sheet", "url": s_url}])
+            elif sres.get("ok") and sres.get("local_path"):
+                sheet_status = "\n📊 Saved to local Sheet (local_orders_preview.xlsx — /sheet bhej kar download karein)"
+            elif not sres.get("skipped"):
+                sheet_status = f"\n⚠️ Sheet log error: {sres.get('error')}"
+        except Exception as exc:
+            sheet_status = f"\n⚠️ Sheet log failed: {exc}"
+
+        kb_rows.append([
+            {"text": "✏️ Edit / Revise This", "callback_data": "revise:open"},
+            {"text": "🆕 New Quotation", "callback_data": "revise:new"},
+        ])
+
+        tg.send_document(
+            chat_id,
+            filename,
+            pdf_bytes,
+            caption=(
+                f"✅ {draft['doc_title']} Ready: {draft['doc_no']}\n"
+                f"Client: {draft['billed_to']}\n"
+                f"Total: {format_inr(totals['total'])}"
+                f"{sheet_status}\n\n"
+                "💡 Edit karke dubara PDF banana ho toh seedha bol/likh dein (ya New Quotation dabayein)."
+            ),
+            parse_mode="",
+            reply_markup={"inline_keyboard": kb_rows},
+        )
+
+        # Preserve completed quotation in COMPLETED state & save to recent orders memory (Redis + Sheets)
+        draft["pending_matches"] = []
+        draft["queued_confirm_generate"] = False
+        save_recent_order(draft)
+        save_user_session(user_id, {
+            "state": "COMPLETED",
+            "draft": draft,
+            "history": [],
+        })
     except Exception as exc:
-        sheet_status = f"\n⚠️ Sheet log failed: {exc}"
-
-    kb_rows.append([
-        {"text": "✏️ Edit / Revise This", "callback_data": "revise:open"},
-        {"text": "🆕 New Quotation", "callback_data": "revise:new"},
-    ])
-
-    tg.send_document(
-        chat_id,
-        filename,
-        pdf_bytes,
-        caption=(
-            f"✅ {draft['doc_title']} Ready: {draft['doc_no']}\n"
-            f"Client: {draft['billed_to']}\n"
-            f"Total: {format_inr(totals['total'])}"
-            f"{sheet_status}\n\n"
-            "💡 Edit karke dubara PDF banana ho toh seedha bol/likh dein (ya New Quotation dabayein)."
-        ),
-        parse_mode="",
-        reply_markup={"inline_keyboard": kb_rows},
-    )
-
-    # Preserve completed quotation in COMPLETED state & save to recent orders memory (Redis + Sheets)
-    draft["pending_matches"] = []
-    draft["queued_confirm_generate"] = False
-    save_recent_order(draft)
-    save_user_session(user_id, {
-        "state": "COMPLETED",
-        "draft": draft,
-        "history": [],
-    })
+        try:
+            tg.send_message(chat_id, f"❌ PDF generate karne mein error aaya: `{exc}`\nKripya dubara Confirm & Generate PDF dabayein.", parse_mode="")
+        except Exception:
+            pass
+        raise
 
 
 def _run_agent_turn(

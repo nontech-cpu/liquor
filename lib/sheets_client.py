@@ -36,7 +36,7 @@ def _post_bridge(payload: dict[str, Any]) -> dict[str, Any]:
     body = dict(payload)
     body["secret"] = secret
 
-    resp = httpx.post(url, json=body, follow_redirects=True, timeout=20.0)
+    resp = httpx.post(url, json=body, follow_redirects=True, timeout=12.0)
     resp.raise_for_status()
     data = resp.json()
     if data.get("ok") and data.get("sheet_url"):
