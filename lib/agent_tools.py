@@ -13,7 +13,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from lib.brand_matcher import match_brand_strict, normalize_text, search_brands
+from lib.brand_matcher import PACK_ALIASES, extract_pack_and_qty, match_brand_strict, normalize_text, search_brands
 from lib.pdf_reportlab import compute_totals, format_inr
 from lib.sheets_client import lookup_order_from_sheet
 from lib.storage import find_recent_order
@@ -378,6 +378,16 @@ class DraftToolSession:
                 except (TypeError, ValueError):
                     qty = None
 
+            # Sanitize Hindi/English pack aliases & inline qty if LLM left them inside `query`
+            if pack_ml is None or qty is None:
+                parsed_q, parsed_pack, parsed_qty = extract_pack_and_qty(q)
+                if parsed_q:
+                    q = parsed_q
+                if pack_ml is None and parsed_pack is not None:
+                    pack_ml = parsed_pack
+                if qty is None and parsed_qty is not None and parsed_qty > 0:
+                    qty = parsed_qty
+
             match = match_brand_strict(q, self.catalog_items, pack_ml=pack_ml, limit=6)
             status = match["status"]
             cands = match["candidates"]
@@ -506,6 +516,8 @@ class DraftToolSession:
             d["items"] = [it for idx, it in enumerate(items) if idx not in indices_to_remove]
 
         recalc_percent_discount(d)
+        if not changed_msgs:
+            return {"ok": False, "no_op": True, "reason": "No matching item found in active draft", "items_count": len(d["items"])}
         return {"ok": True, "changed": changed_msgs, "items_count": len(d["items"]), "totals": compute_totals(d)}
 
     def _tool_set_charges(self, args: dict[str, Any]) -> dict[str, Any]:

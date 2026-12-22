@@ -25,6 +25,7 @@ from lib import telegram_api as tg
 from lib.agent_tools import (
     DraftToolSession,
     is_asr_noise,
+    missing_required_fields,
     new_empty_draft,
     normalize_date_str,
     recalc_percent_discount,
@@ -41,6 +42,7 @@ from lib.sheets_client import (
     sheets_configured,
 )
 from lib.storage import (
+    claim_update_id,
     clear_user_session,
     get_pricelist,
     get_user_session,
@@ -264,6 +266,11 @@ def _prompt_next_missing_or_confirm(
     _send_confirmation(chat_id, draft)
 
 
+def _md(val: Any) -> str:
+    """Escapes user/catalog text for Telegram Markdown v1 so underscores/asterisks never break formatting."""
+    return str(val or "").replace("_", "\\_").replace("*", "\\*").replace("`", "\\`").replace("[", "\\[")
+
+
 def _format_confirmation_text(draft: dict[str, Any]) -> str:
     totals = compute_totals(draft)
     items = draft.get("items", [])
@@ -272,10 +279,10 @@ def _format_confirmation_text(draft: dict[str, Any]) -> str:
     lines = [
         f"📋 *CONFIRMATION SUMMARY ({doc_title})*",
         "━━━━━━━━━━━━━━━━━━━━━━",
-        f"👤 *Billed To:* {draft.get('billed_to') or '-'}",
-        f"🎪 *Event Name:* {draft.get('event_name') or '-'}",
-        f"📍 *Event Venue:* {draft.get('event_venue') or '-'}",
-        f"📅 *Event Date:* {draft.get('event_date') or '-'}",
+        f"👤 *Billed To:* {_md(draft.get('billed_to') or '-')}",
+        f"🎪 *Event Name:* {_md(draft.get('event_name') or '-')}",
+        f"📍 *Event Venue:* {_md(draft.get('event_venue') or '-')}",
+        f"📅 *Event Date:* {_md(draft.get('event_date') or '-')}",
         "",
         "*Items (Latest RSBCL MRP):*",
     ]
@@ -286,7 +293,7 @@ def _format_confirmation_text(draft: dict[str, Any]) -> str:
         for idx, it in enumerate(items, start=1):
             amt = float(it["mrp"]) * int(it["quantity"])
             lines.append(
-                f"{idx}. *{it['display_name']}*\n"
+                f"{idx}. *{_md(it['display_name'])}*\n"
                 f"    `{it['pack_label']}` | Qty: `{it['quantity']}` × `{format_inr(it['mrp'])}` = *{format_inr(amt)}*"
             )
 
@@ -391,7 +398,7 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
     draft = sess["draft"]
     pending = draft.get("pending_matches", [])
     if not pending:
-        if draft.pop("queued_confirm_generate", False) and user is not None and not _next_missing_field(draft):
+        if draft.pop("queued_confirm_generate", False) and user is not None and not missing_required_fields(draft):
             _execute_pdf_and_sheet(chat_id, user_id, user, draft)
             return
         if draft.get("asked_charges"):
@@ -644,10 +651,11 @@ def _run_agent_turn(
         )
 
     draft = tool_sess.draft
-    draft["pending_matches"] = list(tool_sess.pending_new)
+    prior_pending = list(draft.get("pending_matches") or []) if cur_state == "WAIT_PICK" else []
+    draft["pending_matches"] = list(tool_sess.pending_new) + prior_pending
 
-    # Priority 1: Pick buttons for ambiguous or unmatched bottles
-    if tool_sess.pending_new:
+    # Priority 1: Pick buttons for ambiguous or unmatched bottles (new first, then remaining prior queue)
+    if draft["pending_matches"]:
         if tool_sess.ui.get("queued_generate_pdf"):
             draft["queued_confirm_generate"] = True
         _record_turn(sess, transcript, "Pick variant")
@@ -655,7 +663,7 @@ def _run_agent_turn(
         if heard_line or tool_sess.updates:
             note_parts = [heard_line.strip()] if heard_line.strip() else []
             if tool_sess.updates:
-                note_parts.append(f"✅ *Updated:* {', '.join(tool_sess.updates[:5])}")
+                note_parts.append(f"✅ *Updated:* {_md(', '.join(tool_sess.updates[:5]))}")
             tg.send_message(chat_id, "\n".join(note_parts))
         _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
         return
@@ -663,7 +671,7 @@ def _run_agent_turn(
     # Priority 2: Generate PDF + Update Google Sheet
     if tool_sess.ui["generate_pdf"]:
         if heard_line or tool_sess.updates:
-            upd = f"✅ *Updated:* {', '.join(tool_sess.updates[:5])}" if tool_sess.updates else ""
+            upd = f"✅ *Updated:* {_md(', '.join(tool_sess.updates[:5]))}" if tool_sess.updates else ""
             msg_note = f"{heard_line}{upd}".strip()
             if msg_note:
                 tg.send_message(chat_id, msg_note)
@@ -676,7 +684,7 @@ def _run_agent_turn(
         _record_turn(sess, transcript, "Show Quotation")
         save_user_session(user_id, sess)
         if heard_line or tool_sess.updates:
-            upd = f"✅ *Updated:* {', '.join(tool_sess.updates[:5])}" if tool_sess.updates else ""
+            upd = f"✅ *Updated:* {_md(', '.join(tool_sess.updates[:5]))}" if tool_sess.updates else ""
             note = f"{heard_line}{upd}".strip()
             if note:
                 tg.send_message(chat_id, note)
@@ -689,11 +697,11 @@ def _run_agent_turn(
         q = sr["query"]
         cands = sr["candidates"]
         if not cands:
-            tg.send_message(chat_id, f"{heard_line}Koi match nahi mila for `{q}`.")
+            tg.send_message(chat_id, f"{heard_line}Koi match nahi mila for `{_md(q)}`.")
             return
-        lines = [f"{heard_line}🔍 *Results for `{q}`:*"]
+        lines = [f"{heard_line}🔍 *Results for `{_md(q)}`:*"]
         for i, c in enumerate(cands[:6], start=1):
-            lines.append(f"{i}. *{c['display_name']}* (`{c['pack_label']}`) → *₹{c['mrp']:.2f}*")
+            lines.append(f"{i}. *{_md(c['display_name'])}* (`{c['pack_label']}`) → *₹{c['mrp']:.2f}*")
         reply = "\n".join(lines)
         _record_turn(sess, transcript, f"Search {q}")
         save_user_session(user_id, sess)
@@ -705,10 +713,10 @@ def _run_agent_turn(
         reply = str(agent_res["reply"])
         _record_turn(sess, transcript, reply)
         save_user_session(user_id, sess)
-        tg.send_message(chat_id, f"{heard_line}{reply}")
+        tg.send_message(chat_id, f"{heard_line}{_md(reply)}")
         return
 
-    prefix = f"{heard_line}✅ *Updated:* {', '.join(tool_sess.updates[:5])}" if tool_sess.updates else heard_line.strip()
+    prefix = f"{heard_line}✅ *Updated:* {_md(', '.join(tool_sess.updates[:5]))}" if tool_sess.updates else heard_line.strip()
     _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix=prefix, history_user_msg=transcript)
 
 
@@ -1399,6 +1407,9 @@ def _handle_callback(cb: dict[str, Any]) -> None:
 
 
 def process_telegram_update(update: dict[str, Any]) -> None:
+    upd_id = update.get("update_id")
+    if not claim_update_id(upd_id):
+        return
     if "message" in update:
         _handle_message(update["message"])
     elif "callback_query" in update:

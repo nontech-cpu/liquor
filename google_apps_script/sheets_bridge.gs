@@ -111,17 +111,22 @@ function doPost(e) {
 
       const qTokens = q.replace(/\./g, ' ').split(' ').filter(t => t.length >= 3 && !['mr', 'mrs', 'ms', 'shri'].includes(t));
       let matched = null;
+      let partialMatch = null;
       for (let r = sumVals.length - 1; r >= 1; r--) {
         const row = sumVals[r];
         const client = String(row[3] || '').toLowerCase().trim().replace(/\s+/g, ' ');
         const docNo = String(row[2] || '').toLowerCase().trim();
-        const directHit = (q === client || q === docNo || (q.length >= 3 && (client.includes(q) || q.includes(client))));
-        const tokenHit = qTokens.length > 0 && qTokens.every(t => client.replace(/\./g, ' ').includes(t));
-        if (directHit || tokenHit) {
+        if (q === client || q === docNo) {
           matched = row;
           break;
         }
+        if (!partialMatch) {
+          const directSub = (q.length >= 3 && (client.includes(q) || q.includes(client)));
+          const tokenHit = qTokens.length > 0 && qTokens.every(t => client.replace(/\./g, ' ').includes(t));
+          if (directSub || tokenHit) partialMatch = row;
+        }
       }
+      matched = matched || partialMatch;
       if (!matched) return jsonOut_({ ok: true, found: false });
 
       const targetDoc = String(matched[2] || '');

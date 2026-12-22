@@ -251,13 +251,13 @@ def transcribe_voice(audio_bytes: bytes, mime_type: str = "audio/ogg") -> tuple[
 
 
 def _needs_second_agent_round(called_tools: list[str], results: list[dict[str, Any]]) -> bool:
-    """Skips redundant Round-2 LLM call unless lookup/load/failure requires follow-up reasoning."""
+    """Skips redundant Round-2 LLM call unless lookup/load/no-op/failure requires follow-up reasoning."""
     if "search_rsbcl_catalog" in called_tools:
         return True
     if "load_client_quotation" in called_tools:
         if len(called_tools) == 1 or any(not r.get("found") for r in results if "found" in r):
             return True
-    if any(r.get("ok") is False and r.get("ready") is False for r in results):
+    if any(r.get("ok") is False for r in results):
         return True
     return False
 

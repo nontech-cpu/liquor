@@ -206,7 +206,7 @@ def generate_pdf_bytes(draft: dict[str, Any]) -> bytes:
     billed_card = Table(
         [[Paragraph("BILLED TO", st_card_hdr)], [billed_content]],
         colWidths=[card_w],
-        rowHeights=[21, 76],
+        rowHeights=[21, None],
     )
     billed_card.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (0, 0), C_SOFT),
@@ -231,7 +231,7 @@ def generate_pdf_bytes(draft: dict[str, Any]) -> bytes:
             [Paragraph("Event Date", st_mlbl), Paragraph(str(draft.get("event_date") or ""), st_mval)],
         ],
         colWidths=[card_w * 0.38, card_w * 0.62],
-        rowHeights=[21, 19, 19, 19, 19],
+        rowHeights=[21, None, None, None, None],
     )
     details_card.setStyle(TableStyle([
         ("SPAN", (0, 0), (1, 0)),
@@ -291,7 +291,7 @@ def generate_pdf_bytes(draft: dict[str, Any]) -> bytes:
         usable_w * 0.12,
         usable_w * 0.14,
     ]
-    items_tbl = Table(item_rows, colWidths=col_w, rowHeights=[22] + [20] * total_rows)
+    items_tbl = Table(item_rows, colWidths=col_w, rowHeights=[22] + [None] * total_rows, repeatRows=1)
     items_style = [
         ("BACKGROUND", (0, 0), (-1, 0), C_BLACK),
         ("BOX", (0, 0), (-1, -1), 0.75, C_BORDER),

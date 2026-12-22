@@ -18,6 +18,7 @@ import httpx
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 
+from lib.sheets_client import sync_pricelist_to_sheet
 from lib.storage import get_pricelist, save_pricelist
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -135,6 +136,7 @@ def sync_rsbcl_prices() -> dict[str, Any]:
         "total_items": len(sorted_items),
         "items": sorted_items,
     })
+    sheet_sync = sync_pricelist_to_sheet(sorted_items)
 
     return {
         "synced_at": now_iso,
@@ -142,6 +144,7 @@ def sync_rsbcl_prices() -> dict[str, Any]:
         "added_count": len(added),
         "updated_count": len(updated),
         "removed_count": removed_count,
+        "sheet_synced": bool(sheet_sync.get("ok")),
         "sample_updated": updated[:10],
         "sample_added": added[:10],
     }

@@ -247,3 +247,13 @@ def lookup_order_from_sheet(client_query: str) -> dict[str, Any] | None:
     except Exception:
         return None
     return None
+
+
+def sync_pricelist_to_sheet(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pushes latest RSBCL pricelist items into the `RSBCL_Pricelist` tab on Google Sheets."""
+    if not sheets_configured() or not items:
+        return {"ok": False, "skipped": True}
+    try:
+        return _post_bridge({"action": "sync_pricelist", "items": items})
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}

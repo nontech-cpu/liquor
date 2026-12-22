@@ -396,6 +396,57 @@ def run_tests():
             assert loaded["discount"] == 5000.0 and len(loaded["items"]) == 1
     print("[PASS] Strict 1L unavailability, explicit qty picker, undo restore & Redis/Sheet client memory verified!")
 
+    # 6g. Production hardening matrix: update_id deduplication, Hindi slang packs, WAIT_PICK preservation, exact-first lookup & long multi-row PDF
+    # 1) Hindi pack aliases + query sanitizer
+    assert extract_pack_and_qty("Old Monk addha") == ("Old Monk", 375, None)
+    assert extract_pack_and_qty("Royal Stag paua 5") == ("Royal Stag", 180, 5)
+    ts_slang = webhook_mod.DraftToolSession({"state": "ASK_ITEMS", "draft": webhook_mod.new_empty_draft()}, catalog["items"])
+    ts_slang.execute("add_liquor_items", {"items": [{"query": "100 Pipers addha 4"}]})
+    assert len(ts_slang.draft["items"]) == 1 and ts_slang.draft["items"][0]["pack_size"] == 375 and ts_slang.draft["items"][0]["quantity"] == 4
+    ts_slang.execute("add_liquor_items", {"items": [{"query": "100 Pipers khamba 4"}]})
+    assert ts_slang.pending_new and ts_slang.pending_new[0]["pack_ml"] == 750 and ts_slang.pending_new[0]["quantity"] == 4
+
+    # 2) Round-2 feedback check on no-op modify / missing client load
+    assert ai_mod._needs_second_agent_round(["modify_or_remove_items"], [ts_slang.execute("modify_or_remove_items", {"changes": [{"query": "Corona", "remove": True}]})]) is True
+    assert ai_mod._needs_second_agent_round(["load_client_quotation"], [{"ok": False, "found": False}]) is True
+
+    # 3) Exact client priority over substring match in find_recent_order
+    from lib.storage import save_recent_order, find_recent_order
+    save_recent_order({"doc_no": "QTN-EX-1", "billed_to": "Rajesh", "items": [{**lions_hits[0], "quantity": 2}], "discount": 0})
+    save_recent_order({"doc_no": "QTN-EX-2", "billed_to": "Rajesh Sharma", "items": [{**lions_hits[0], "quantity": 5}], "discount": 0})
+    assert find_recent_order("Rajesh")["doc_no"] == "QTN-EX-1"
+
+    # 4) WAIT_PICK preserves pending items during side edit + duplicate update_id ignored!
+    clear_user_session(1001)
+    save_user_session(1001, {
+        "state": "WAIT_PICK",
+        "draft": {
+            **webhook_mod.new_empty_draft(),
+            "billed_to": "Mr Anil", "event_date": "01-Jan-2027",
+            "pending_matches": [{"raw_line": "100 Pipers 750ml x5", "query": "100 Pipers", "pack_ml": 750, "quantity": 5, "status": "ambiguous", "selected": None, "candidates": [lions_hits[0]]}],
+        },
+        "history": [],
+    })
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg):
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("set_charges", {"discount_inr": 2500}), {"ok": True, "provider": "gemini", "tools": ["set_charges"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update({"update_id": 99001, "message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "text": "discount 2500 bhi lagao"}})
+            s_wp = get_user_session(1001)
+            assert s_wp["draft"]["discount"] == 2500.0
+            assert len(s_wp["draft"]["pending_matches"]) == 1, "Pending item dropped on WAIT_PICK side edit!"
+
+        # Replaying same update_id=99001 must be ignored (discount stays untouched if mutated locally first)
+        s_wp["draft"]["discount"] = 7777.0
+        save_user_session(1001, s_wp)
+        webhook_mod.process_telegram_update({"update_id": 99001, "message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "text": "discount 2500 bhi lagao"}})
+        assert get_user_session(1001)["draft"]["discount"] == 7777.0, "Duplicate update_id was re-processed!"
+
+    # 5) Auto-height ReportLab multi-item & long-name PDF test (18 items)
+    long_items = [{**lions_hits[0], "display_name": f"LONG PREMIUM RESERVE WHISKY EDITION #{i} VERY LONG BRAND NAME FOR WRAPPING TEST", "quantity": i + 1} for i in range(18)]
+    big_pdf = generate_pdf_bytes({**draft, "items": long_items})
+    big_doc = pymupdf.open(stream=big_pdf, filetype="pdf")
+    assert len(big_doc) >= 1 and len(big_pdf) > 20000
+    print(f"[PASS] Production hardening matrix verified (idempotency, Hindi slang, WAIT_PICK queue, exact client, {len(big_doc)}-page auto-height PDF)!")
+
     # 7. Verify Flask app.py routes for Vercel
     client = flask_app_mod.app.test_client()
     r1 = client.get("/")

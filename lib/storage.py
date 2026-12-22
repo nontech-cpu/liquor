@@ -134,6 +134,23 @@ def clear_user_session(user_id: int) -> None:
     delete_key(f"bot:session:{user_id}")
 
 
+def claim_update_id(update_id: int | str | None) -> bool:
+    """
+    Atomic idempotency lock for Telegram webhook `update_id` (TTL 120s).
+    Returns True if first time seeing this update_id, False on duplicate retry.
+    """
+    if update_id is None:
+        return True
+    key = f"bot:upd:{update_id}"
+    if not _upstash_configured():
+        if key in _MEM_STORE:
+            return False
+        _MEM_STORE[key] = "1"
+        return True
+    res = _redis_cmd("SET", key, "1", "NX", "EX", 120)
+    return bool(res == "OK" or res is True)
+
+
 def save_recent_order(draft: dict[str, Any]) -> None:
     """Stores last 30 finalized orders in Redis so any client's bill can be loaded later."""
     billed_to = str(draft.get("billed_to") or "").strip()
@@ -168,7 +185,7 @@ def save_recent_order(draft: dict[str, Any]) -> None:
 
 
 def find_recent_order(query: str) -> dict[str, Any] | None:
-    """Looks up newest saved quotation/invoice matching client name or doc number."""
+    """Looks up newest saved quotation/invoice matching client name or doc number (exact match first)."""
     q = " ".join((query or "").lower().split())
     if not q:
         return None
@@ -176,14 +193,21 @@ def find_recent_order(query: str) -> dict[str, Any] | None:
     if not isinstance(orders, list):
         return None
 
-    # Exact/substring match first
+    # Pass 1: Exact client name or exact doc number match
     for o in orders:
         client = " ".join(str(o.get("billed_to") or "").lower().split())
         doc_no = str(o.get("doc_no") or "").lower()
-        if q == client or q == doc_no or (len(q) >= 3 and (q in client or client in q)):
+        if q == client or q == doc_no:
             return o
 
-    # Token overlap fallback (e.g. 'Rakesh' matching 'Mr. Rakesh Kumar')
+    # Pass 2: Substring match
+    if len(q) >= 3:
+        for o in orders:
+            client = " ".join(str(o.get("billed_to") or "").lower().split())
+            if q in client or client in q:
+                return o
+
+    # Pass 3: Token overlap fallback (e.g. 'Rakesh' matching 'Mr. Rakesh Kumar')
     q_toks = [t for t in q.replace(".", " ").split() if len(t) >= 3 and t not in {"mr", "mrs", "ms", "shri", "dr"}]
     if not q_toks:
         return None
