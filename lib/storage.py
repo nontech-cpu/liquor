@@ -132,3 +132,63 @@ def save_user_session(user_id: int, session_data: dict[str, Any]) -> None:
 
 def clear_user_session(user_id: int) -> None:
     delete_key(f"bot:session:{user_id}")
+
+
+def save_recent_order(draft: dict[str, Any]) -> None:
+    """Stores last 30 finalized orders in Redis so any client's bill can be loaded later."""
+    billed_to = str(draft.get("billed_to") or "").strip()
+    doc_no = str(draft.get("doc_no") or "").strip()
+    if not billed_to or not draft.get("items"):
+        return
+
+    entry = {
+        "doc_title": str(draft.get("doc_title") or "QUOTATION"),
+        "doc_no": doc_no,
+        "billed_to": billed_to,
+        "event_name": str(draft.get("event_name") or ""),
+        "event_venue": str(draft.get("event_venue") or ""),
+        "event_date": str(draft.get("event_date") or ""),
+        "items": [dict(it) for it in draft.get("items", [])],
+        "discount": float(draft.get("discount") or 0),
+        "discount_percent": float(draft.get("discount_percent") or 0),
+        "transportation": float(draft.get("transportation") or 0),
+        "marketing_cost": float(draft.get("marketing_cost") or 0),
+        "saved_at": datetime.now().isoformat(),
+    }
+
+    existing = get_json("rsbcl:recent_orders")
+    orders: list[dict[str, Any]] = list(existing) if isinstance(existing, list) else []
+    base_doc = doc_no.split("-R")[0] if doc_no else ""
+    orders = [
+        o for o in orders
+        if (not base_doc or str(o.get("doc_no") or "").split("-R")[0] != base_doc)
+    ]
+    orders.insert(0, entry)
+    set_json("rsbcl:recent_orders", orders[:30], ttl_sec=2592000)
+
+
+def find_recent_order(query: str) -> dict[str, Any] | None:
+    """Looks up newest saved quotation/invoice matching client name or doc number."""
+    q = " ".join((query or "").lower().split())
+    if not q:
+        return None
+    orders = get_json("rsbcl:recent_orders")
+    if not isinstance(orders, list):
+        return None
+
+    # Exact/substring match first
+    for o in orders:
+        client = " ".join(str(o.get("billed_to") or "").lower().split())
+        doc_no = str(o.get("doc_no") or "").lower()
+        if q == client or q == doc_no or (len(q) >= 3 and (q in client or client in q)):
+            return o
+
+    # Token overlap fallback (e.g. 'Rakesh' matching 'Mr. Rakesh Kumar')
+    q_toks = [t for t in q.replace(".", " ").split() if len(t) >= 3 and t not in {"mr", "mrs", "ms", "shri", "dr"}]
+    if not q_toks:
+        return None
+    for o in orders:
+        client = " ".join(str(o.get("billed_to") or "").lower().replace(".", " ").split())
+        if all(t in client for t in q_toks):
+            return o
+    return None

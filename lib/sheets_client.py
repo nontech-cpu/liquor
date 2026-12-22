@@ -184,3 +184,66 @@ def log_order_to_sheet(draft: dict[str, Any], created_by: str) -> dict[str, Any]
     if not sheets_configured():
         return _append_local_order(order_payload)
     return _post_bridge({"action": "append_order", "order": order_payload})
+
+
+def lookup_order_from_sheet(client_query: str) -> dict[str, Any] | None:
+    """
+    Fetches the latest matching order for `client_query` from Google Sheets (or local Excel preview).
+    Returns normalized order dict or None if unavailable / not found.
+    """
+    q = " ".join((client_query or "").strip().lower().split())
+    if not q:
+        return None
+
+    if not sheets_configured():
+        if not LOCAL_SHEET_PATH.exists():
+            return None
+        try:
+            wb = openpyxl.load_workbook(LOCAL_SHEET_PATH, data_only=True)
+            ws_sum = wb["Orders_Summary"]
+            ws_items = wb["Order_Items"]
+            matched_row = None
+            for row in list(ws_sum.iter_rows(min_row=2, values_only=True))[::-1]:
+                client = " ".join(str(row[3] or "").lower().split())
+                doc_no = str(row[2] or "").lower()
+                if q in client or client in q or q == doc_no:
+                    matched_row = row
+                    break
+            if not matched_row:
+                return None
+            doc_no_val = str(matched_row[2] or "")
+            items = []
+            for ir in ws_items.iter_rows(min_row=2, values_only=True):
+                if str(ir[1] or "") == doc_no_val:
+                    pack_lbl = str(ir[6] or "")
+                    pack_sz = int("".join(ch for ch in pack_lbl if ch.isdigit()) or 0)
+                    items.append({
+                        "display_name": str(ir[5] or ""),
+                        "pack_label": pack_lbl,
+                        "pack_size": pack_sz,
+                        "quantity": int(ir[7] or 1),
+                        "mrp": float(ir[8] or 0.0),
+                    })
+            return {
+                "doc_title": str(matched_row[1] or "QUOTATION"),
+                "doc_no": doc_no_val,
+                "billed_to": str(matched_row[3] or ""),
+                "event_name": str(matched_row[4] or ""),
+                "event_venue": str(matched_row[5] or ""),
+                "event_date": str(matched_row[6] or ""),
+                "discount": float(matched_row[10] or 0.0),
+                "discount_percent": 0.0,
+                "transportation": float(matched_row[11] or 0.0),
+                "marketing_cost": float(matched_row[12] or 0.0),
+                "items": items,
+            }
+        except Exception:
+            return None
+
+    try:
+        res = _post_bridge({"action": "find_order", "query": client_query})
+        if res.get("ok") and res.get("found") and isinstance(res.get("order"), dict):
+            return res["order"]
+    except Exception:
+        return None
+    return None

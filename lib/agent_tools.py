@@ -7,13 +7,16 @@ or trigger PDF/Sheets through these validated Python tools — zero invented MRP
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from lib.brand_matcher import normalize_text, search_brands
+from lib.brand_matcher import match_brand_strict, normalize_text, search_brands
 from lib.pdf_reportlab import compute_totals, format_inr
+from lib.sheets_client import lookup_order_from_sheet
+from lib.storage import find_recent_order
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -161,7 +164,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "add_liquor_items",
-        "description": "Search RSBCL catalog and add one or more liquor bottles/items by brand query, optional pack_ml (e.g. 750, 330, 180), and quantity.",
+        "description": "Search RSBCL catalog & Google Sheet pricelist strictly by exact brand and optional pack_ml (e.g. 750, 375, 180, 150, 1000). IMPORTANT: Only set `quantity` if user explicitly stated a bottle count; otherwise omit/null so user can choose qty.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -171,10 +174,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "query": {"type": "string", "description": "Liquor brand name"},
-                            "pack_ml": {"type": "integer", "description": "Pack size in ml if mentioned"},
-                            "quantity": {"type": "integer", "description": "Bottle count (default 1)"},
+                            "pack_ml": {"type": "integer", "description": "Pack size in ml ONLY if user mentioned (1L -> 1000, 750ml -> 750, 150ml -> 150, etc.)"},
+                            "quantity": {"type": "integer", "description": "Bottle count ONLY if explicitly stated by user; omit if not specified"},
                         },
-                        "required": ["query", "quantity"],
+                        "required": ["query"],
                     },
                 },
             },
@@ -239,8 +242,19 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {"type": "object", "properties": {}},
     },
     {
+        "name": "load_client_quotation",
+        "description": "Fetch and load an existing client's quotation/invoice from memory or Google Sheets into the active session so edits apply cleanly without asking client name again. Call whenever user mentions another client's bill (e.g. 'Mr Rakesh ke bill mein...').",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "client_name": {"type": "string", "description": "Client name or quotation number (e.g. 'Mr Rakesh' or 'QTN-2026-001')"},
+            },
+            "required": ["client_name"],
+        },
+    },
+    {
         "name": "start_new_quotation",
-        "description": "Clear the active/completed draft and start a brand new empty quotation. Call ONLY when user asks for a new/fresh quotation or reset.",
+        "description": "Clear the current draft ONLY when user clearly asks to start a brand-new empty quotation ('naya bill shuru karo', 'start fresh', 'reset'). NEVER call for 'wapis quotation do', 'bura/pura quotation do', or 'dikhao'.",
         "parameters": {"type": "object", "properties": {}},
     },
 ]
@@ -288,6 +302,8 @@ class DraftToolSession:
             return self._tool_show_quotation()
         if name == "generate_pdf_and_update_sheet":
             return self._tool_generate_pdf()
+        if name == "load_client_quotation":
+            return self._tool_load_client(args)
         if name == "start_new_quotation":
             return self._tool_start_new()
         return {"ok": False, "error": f"Unknown tool: {name}"}
@@ -339,7 +355,7 @@ class DraftToolSession:
         self._mark_revision_if_completed()
         d = self.draft
         added_info: list[dict[str, Any]] = []
-        ambiguous_info: list[dict[str, Any]] = []
+        pending_info: list[dict[str, Any]] = []
 
         for req in args.get("items") or []:
             q = str(req.get("query") or "").strip()
@@ -351,52 +367,97 @@ class DraftToolSession:
                     pack_ml = int(pack_ml)
                 except (TypeError, ValueError):
                     pack_ml = None
-            qty = max(1, int(req.get("quantity") or 1))
-            cands = search_brands(q, self.catalog_items, pack_ml=pack_ml, limit=6)
-            raw_desc = f"{q} {f'{pack_ml}ml' if pack_ml else ''} x{qty}".strip()
 
-            if not cands:
+            raw_qty = req.get("quantity")
+            qty: int | None = None
+            if raw_qty is not None:
+                try:
+                    q_int = int(raw_qty)
+                    if q_int > 0:
+                        qty = q_int
+                except (TypeError, ValueError):
+                    qty = None
+
+            match = match_brand_strict(q, self.catalog_items, pack_ml=pack_ml, limit=6)
+            status = match["status"]
+            cands = match["candidates"]
+            avail_packs = match["available_packs"]
+            qty_lbl = f" x{qty}" if qty is not None else ""
+            raw_desc = f"{q}{f' {pack_ml}ml' if pack_ml else ''}{qty_lbl}".strip()
+
+            if status == "brand_not_found":
                 entry = {
                     "raw_line": raw_desc, "query": q, "pack_ml": pack_ml,
-                    "quantity": qty, "status": "not_found", "selected": None, "candidates": [],
+                    "quantity": qty, "status": "brand_not_found", "selected": None, "candidates": [],
+                    "available_packs": [],
                 }
                 self.pending_new.append(entry)
-                ambiguous_info.append({"query": raw_desc, "status": "not_found", "candidates": []})
+                pending_info.append({"query": raw_desc, "status": "brand_not_found"})
                 continue
 
-            top = cands[0]
-            second = cands[1] if len(cands) > 1 else None
-            pack_ok = (pack_ml is None) or (int(top["pack_size"]) == int(pack_ml))
-            clear_margin = (second is None) or (top["_score"] - second["_score"] >= 0.08)
-            exact_name = normalize_text(top["display_name"]) == normalize_text(q)
-
-            if pack_ok and (exact_name or (top["_score"] >= 0.85 and clear_margin)):
-                sel = dict(top)
-                sel["quantity"] = qty
-                d.setdefault("items", []).append(sel)
-                self.updates.append(f"+ {sel['display_name']} ({sel['pack_label']}) x{qty}")
-                self.mutated = True
-                added_info.append({
-                    "display_name": sel["display_name"],
-                    "pack_label": sel["pack_label"],
-                    "mrp": sel["mrp"],
-                    "quantity": qty,
-                    "amount": round(float(sel["mrp"]) * qty, 2),
-                })
-            else:
+            if status == "pack_unavailable":
                 entry = {
                     "raw_line": raw_desc, "query": q, "pack_ml": pack_ml,
-                    "quantity": qty, "status": "ambiguous", "selected": None, "candidates": cands,
+                    "quantity": qty, "status": "pack_unavailable",
+                    "requested_pack": pack_ml,
+                    "available_packs": avail_packs,
+                    "selected": None, "candidates": cands,
                 }
                 self.pending_new.append(entry)
-                ambiguous_info.append({
+                pending_info.append({
                     "query": raw_desc,
-                    "status": "ambiguous",
-                    "top_candidates": [f"{c['display_name']} ({c['pack_label']}) - ₹{c['mrp']:.0f}" for c in cands[:4]],
+                    "status": "pack_unavailable",
+                    "requested_pack_ml": pack_ml,
+                    "available_packs_ml": avail_packs,
                 })
+                continue
+
+            if status == "exact_match" and match["selected"]:
+                top = match["selected"]
+                if qty is None:
+                    # Exact brand+pack found, but user omitted qty -> never assume 1! Ask/offer quick qty!
+                    entry = {
+                        "raw_line": raw_desc, "query": q, "pack_ml": int(top["pack_size"]),
+                        "quantity": None, "status": "need_qty",
+                        "selected": dict(top), "candidates": [dict(top)],
+                        "available_packs": avail_packs,
+                    }
+                    self.pending_new.append(entry)
+                    pending_info.append({
+                        "query": raw_desc, "status": "need_qty",
+                        "matched_brand": f"{top['display_name']} ({top['pack_label']}) - ₹{top['mrp']:.0f}",
+                    })
+                else:
+                    sel = dict(top)
+                    sel["quantity"] = qty
+                    d.setdefault("items", []).append(sel)
+                    self.updates.append(f"+ {sel['display_name']} ({sel['pack_label']}) x{qty}")
+                    self.mutated = True
+                    added_info.append({
+                        "display_name": sel["display_name"],
+                        "pack_label": sel["pack_label"],
+                        "mrp": sel["mrp"],
+                        "quantity": qty,
+                        "amount": round(float(sel["mrp"]) * qty, 2),
+                    })
+                continue
+
+            # status == "ambiguous": show matching options for user to select
+            entry = {
+                "raw_line": raw_desc, "query": q, "pack_ml": pack_ml,
+                "quantity": qty, "status": "ambiguous",
+                "selected": None, "candidates": cands,
+                "available_packs": avail_packs,
+            }
+            self.pending_new.append(entry)
+            pending_info.append({
+                "query": raw_desc,
+                "status": "ambiguous",
+                "top_candidates": [f"{c['display_name']} ({c['pack_label']}) - ₹{c['mrp']:.0f}" for c in cands[:4]],
+            })
 
         recalc_percent_discount(d)
-        return {"ok": True, "added": added_info, "needs_pick": ambiguous_info, "totals": compute_totals(d)}
+        return {"ok": True, "added": added_info, "needs_pick": pending_info, "totals": compute_totals(d)}
 
     def _tool_modify_items(self, args: dict[str, Any]) -> dict[str, Any]:
         self._mark_revision_if_completed()
@@ -529,7 +590,80 @@ class DraftToolSession:
         self.ui["generate_pdf"] = True
         return {"ok": True, "ready": True, "totals": compute_totals(self.draft)}
 
+    def _tool_load_client(self, args: dict[str, Any]) -> dict[str, Any]:
+        client_q = str(args.get("client_name") or "").strip()
+        if not client_q:
+            return {"ok": False, "found": False, "error": "client_name required"}
+
+        found = find_recent_order(client_q)
+        source = "redis"
+        if not found:
+            found = lookup_order_from_sheet(client_q)
+            source = "google_sheet"
+
+        if not found:
+            return {"ok": False, "found": False, "client_query": client_q}
+
+        # Rehydrate items against live RSBCL catalog so latest govt MRPs apply cleanly
+        loaded_items: list[dict[str, Any]] = []
+        for row_it in found.get("items") or []:
+            dname = str(row_it.get("display_name") or "").strip()
+            psz = int(row_it.get("pack_size") or 0) or None
+            qty = max(1, int(row_it.get("quantity") or 1))
+            matched = match_brand_strict(dname, self.catalog_items, pack_ml=psz, limit=1)
+            if matched["status"] == "exact_match" and matched["selected"]:
+                item_obj = dict(matched["selected"])
+                item_obj["quantity"] = qty
+                loaded_items.append(item_obj)
+            elif matched["candidates"]:
+                item_obj = dict(matched["candidates"][0])
+                item_obj["quantity"] = qty
+                loaded_items.append(item_obj)
+            else:
+                loaded_items.append({
+                    "display_name": dname,
+                    "pack_label": row_it.get("pack_label") or (f"{psz}ML" if psz else ""),
+                    "pack_size": psz or 0,
+                    "mrp": float(row_it.get("mrp") or 0.0),
+                    "quantity": qty,
+                })
+
+        loaded_draft = new_empty_draft()
+        loaded_draft.update({
+            "doc_title": str(found.get("doc_title") or "QUOTATION"),
+            "doc_no": str(found.get("doc_no") or ""),
+            "billed_to": str(found.get("billed_to") or client_q),
+            "event_name": str(found.get("event_name") or ""),
+            "event_venue": str(found.get("event_venue") or ""),
+            "event_date": str(found.get("event_date") or ""),
+            "items": loaded_items,
+            "discount": float(found.get("discount") or 0.0),
+            "discount_percent": float(found.get("discount_percent") or 0.0),
+            "transportation": float(found.get("transportation") or 0.0),
+            "marketing_cost": float(found.get("marketing_cost") or 0.0),
+            "_is_revision": bool(found.get("doc_no")),
+        })
+        recalc_percent_discount(loaded_draft)
+
+        self.sess["draft"] = loaded_draft
+        self.sess["state"] = "CONFIRM"
+        self.mutated = True
+        self.updates.append(f"Loaded {loaded_draft['billed_to']} ({loaded_draft.get('doc_no') or source})")
+        return {
+            "ok": True,
+            "found": True,
+            "source": source,
+            "doc_no": loaded_draft["doc_no"],
+            "billed_to": loaded_draft["billed_to"],
+            "event_date": loaded_draft["event_date"],
+            "items": [f"{it['display_name']} ({it['pack_label']}) x{it['quantity']}" for it in loaded_items],
+            "totals": compute_totals(loaded_draft),
+        }
+
     def _tool_start_new(self) -> dict[str, Any]:
+        old = self.sess.get("draft") or {}
+        if old.get("billed_to") or old.get("items"):
+            self.sess["prev_draft"] = copy.deepcopy(old)
         self.sess["draft"] = new_empty_draft()
         self.sess["state"] = None
         self.sess["history"] = []
@@ -537,4 +671,4 @@ class DraftToolSession:
         self.updates = ["Started fresh quotation"]
         self.ui = {"show_summary": False, "generate_pdf": False, "reset": True, "search_results": None}
         self.mutated = True
-        return {"ok": True, "reset": True}
+        return {"ok": True, "reset": True, "can_restore": bool(self.sess.get("prev_draft"))}

@@ -41,10 +41,16 @@ def extract_pack_and_qty(line: str) -> tuple[str, int | None, int | None]:
     pack_ml: int | None = None
     qty: int | None = None
 
-    m_ml = re.search(r"(?i)\b(\d{2,4})\s*ml\b", work)
-    if m_ml:
-        pack_ml = int(m_ml.group(1))
-        work = work[:m_ml.start()] + " " + work[m_ml.end():]
+    m_ltr = re.search(r"(?i)\b(\d+(?:\.\d+)?)\s*(?:l|ltr|litre|liter)s?\b", work)
+    if m_ltr:
+        pack_ml = int(round(float(m_ltr.group(1)) * 1000))
+        work = work[:m_ltr.start()] + " " + work[m_ltr.end():]
+
+    if pack_ml is None:
+        m_ml = re.search(r"(?i)\b(\d{2,4})\s*ml\b", work)
+        if m_ml:
+            pack_ml = int(m_ml.group(1))
+            work = work[:m_ml.start()] + " " + work[m_ml.end():]
 
     if pack_ml is None:
         for alias, ml_val in PACK_ALIASES.items():
@@ -143,6 +149,76 @@ def search_brands(
         copy_it["_score"] = s
         results.append(copy_it)
     return results
+
+
+def match_brand_strict(
+    query: str,
+    items: list[dict[str, Any]],
+    pack_ml: int | None = None,
+    limit: int = 6,
+) -> dict[str, Any]:
+    """
+    Strictly validates brand + pack_size availability:
+    - brand_not_found: no catalog match for brand query
+    - pack_unavailable: brand matches exist, but requested pack_ml does not exist for them
+    - exact_match: single unambiguous brand + pack match
+    - ambiguous: multiple variants or pack sizes available for selection
+    """
+    text_hits = search_brands(query, items, pack_ml=None, limit=30)
+    if not text_hits:
+        return {
+            "status": "brand_not_found",
+            "requested_pack": pack_ml,
+            "available_packs": [],
+            "selected": None,
+            "candidates": [],
+        }
+
+    top_txt = text_hits[0]["_score"]
+    min_txt = max(0.48, top_txt - 0.18)
+    relevant = [it for it in text_hits if it["_score"] >= min_txt]
+    available_packs = sorted({int(it["pack_size"]) for it in relevant if int(it.get("pack_size") or 0) > 0})
+
+    if pack_ml is not None:
+        pack_hits = [it for it in relevant if int(it.get("pack_size") or 0) == int(pack_ml)]
+        if not pack_hits:
+            return {
+                "status": "pack_unavailable",
+                "requested_pack": int(pack_ml),
+                "available_packs": available_packs,
+                "selected": None,
+                "candidates": relevant[:limit],
+            }
+        cands = pack_hits[:limit]
+    else:
+        cands = relevant[:limit]
+
+    top = cands[0]
+    second = cands[1] if len(cands) > 1 else None
+    q_norm = normalize_text(query)
+    exact_name = normalize_text(top["display_name"]) == q_norm
+    clear_margin = (second is None) or (top["_score"] - second["_score"] >= 0.08)
+    same_brand_other_pack = any(
+        normalize_text(c["display_name"]) == normalize_text(top["display_name"])
+        and int(c["pack_size"]) != int(top["pack_size"])
+        for c in cands[1:]
+    )
+
+    if pack_ml is not None:
+        is_exact = bool(exact_name or (top["_score"] >= 0.85 and clear_margin))
+    else:
+        is_exact = bool(
+            (len(cands) == 1 and (exact_name or top["_score"] >= 0.85))
+            or ((exact_name or (top["_score"] >= 0.85 and clear_margin)) and not same_brand_other_pack)
+        )
+
+    return {
+        "status": "exact_match" if is_exact else "ambiguous",
+        "requested_pack": pack_ml,
+        "available_packs": available_packs,
+        "selected": top if is_exact else None,
+        "candidates": cands,
+    }
 
 
 def parse_and_match_lines(

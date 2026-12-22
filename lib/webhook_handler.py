@@ -45,6 +45,7 @@ from lib.storage import (
     get_pricelist,
     get_user_session,
     next_doc_no,
+    save_recent_order,
     save_user_session,
 )
 
@@ -100,7 +101,7 @@ def _recalc_percent_discount(draft: dict[str, Any]) -> None:
 _NL_OVERRIDE_RE = re.compile(
     r"\b(discount|transport|transportation|marketing|percent|update|change|remove|hata|hatao|"
     r"delete|kar\s*do|karo|laga|lagao|pdf|banao|generate|genrate|confirm|cancel|invoice|wapis|"
-    r"dikhao|show|preview|summary|batao|check|naya|qty|quantity)\b|%",
+    r"dikhao|show|preview|summary|batao|check|naya|qty|quantity|reset|start\s+fresh|new\s+quotation)\b|%",
     re.IGNORECASE,
 )
 
@@ -219,7 +220,12 @@ def _prompt_next_missing_or_confirm(
         sess["state"] = "ASK_BILLED_TO"
         _record_turn(sess, hist_u, "Ask BILLED TO")
         save_user_session(user_id, sess)
-        tg.send_message(chat_id, f"{prefix}👤 *Client / Billed To* ka naam bolein ya likhein:")
+        prev = sess.get("prev_draft")
+        kb = None
+        if isinstance(prev, dict) and (prev.get("billed_to") or prev.get("items")):
+            prev_lbl = str(prev.get("billed_to") or "Previous Quotation")[:28]
+            kb = {"inline_keyboard": [[{"text": f"↩️ Restore ({prev_lbl})", "callback_data": "revise:restore"}]]}
+        tg.send_message(chat_id, f"{prefix}👤 *Client / Billed To* ka naam bolein ya likhein:", reply_markup=kb)
         return
     if missing == "event_name":
         sess["state"] = "ASK_EVENT_NAME"
@@ -397,28 +403,71 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
         return
 
     entry = pending[0]
-    cands = entry["candidates"]
-    if not cands:
+    status = entry.get("status")
+
+    if status == "need_qty" and entry.get("selected"):
+        sel = entry["selected"]
+        sess["state"] = "WAIT_ITEM_QTY"
+        save_user_session(user_id, sess)
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "1", "callback_data": "pickqty:1"},
+                    {"text": "5", "callback_data": "pickqty:5"},
+                    {"text": "10", "callback_data": "pickqty:10"},
+                ],
+                [
+                    {"text": "12", "callback_data": "pickqty:12"},
+                    {"text": "24", "callback_data": "pickqty:24"},
+                    {"text": "⏭ Skip", "callback_data": "pickqty:skip"},
+                ],
+            ]
+        }
+        tg.send_message(
+            chat_id,
+            f"🔢 *{sel['display_name']}* (`{sel['pack_label']}` — {format_inr(sel['mrp'])})\n"
+            "Kitni bottles chahiye? Number bolein/likhein ya neeche button dabayein:",
+            reply_markup=kb,
+        )
+        return
+
+    cands = entry.get("candidates") or []
+    if status in {"brand_not_found", "not_found"} or not cands:
         sess["state"] = "WAIT_MANUAL_SEARCH"
         save_user_session(user_id, sess)
         tg.send_message(
             chat_id,
-            f"⚠️ *'{entry['raw_line']}'* ke liye price list mein koi exact match nahi mila.\n"
-            "Brand ka naam thoda clear likhein (ya `skip` likhein):",
+            f"⚠️ *'{entry['raw_line']}'* exact naam hamari RSBCL price list mein nahi mila.\n"
+            "Sahi brand naam likhein ya Skip karein:",
+            reply_markup={"inline_keyboard": [[{"text": "⏭ Skip This Item", "callback_data": "pick:skip"}]]},
         )
         return
 
     kb = []
-    for idx, c in enumerate(cands[:5]):
+    for idx, c in enumerate(cands[:6]):
         label = f"{c['display_name']} ({c['pack_label']}) - ₹{c['mrp']:.0f}"[:60]
         kb.append([{"text": label, "callback_data": f"pick:{idx}"}])
     kb.append([{"text": "⏭ Skip This Item", "callback_data": "pick:skip"}])
 
     sess["state"] = "WAIT_PICK"
     save_user_session(user_id, sess)
+    if status == "pack_unavailable":
+        req_p = entry.get("requested_pack")
+        packs_txt = ", ".join(f"`{p}ML`" for p in (entry.get("available_packs") or [])) or "N/A"
+        req_lbl = "1L (1000ML)" if req_p == 1000 else f"{req_p}ML"
+        tg.send_message(
+            chat_id,
+            f"⚠️ *'{entry['query']}'* **{req_lbl}** mein price list mein available nahi hai.\n"
+            f"Available pack sizes: {packs_txt}\n"
+            "Neeche available option select karein ya Skip dabayein:",
+            reply_markup={"inline_keyboard": kb},
+        )
+        return
+
+    qty_hint = f"(Qty: `{entry['quantity']}`)" if entry.get("quantity") else "(Select karke Qty batayein)"
     tg.send_message(
         chat_id,
-        f"🔍 *'{entry['raw_line']}'* ke liye multiple variants mile (Qty: `{entry['quantity']}`).\nSahi option select karein:",
+        f"🔍 *'{entry['raw_line']}'* ke liye multiple variants mile {qty_hint}.\nSahi brand/size select karein:",
         reply_markup={"inline_keyboard": kb},
     )
 
@@ -508,9 +557,10 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
         reply_markup={"inline_keyboard": kb_rows},
     )
 
-    # Preserve completed quotation in COMPLETED state for instant revisions (never wipe!)
+    # Preserve completed quotation in COMPLETED state & save to recent orders memory (Redis + Sheets)
     draft["pending_matches"] = []
     draft["queued_confirm_generate"] = False
+    save_recent_order(draft)
     save_user_session(user_id, {
         "state": "COMPLETED",
         "draft": draft,
@@ -940,6 +990,31 @@ def _handle_message(msg: dict[str, Any]) -> None:
         _process_next_ambiguous_or_confirm(chat_id, user_id, sess)
         return
 
+    if state == "WAIT_ITEM_QTY":
+        pending = draft.get("pending_matches", [])
+        if not pending:
+            _prompt_next_missing_or_confirm(chat_id, user_id, sess)
+            return
+        if text.lower() in {"skip", "cancel", "nahi"}:
+            pending.pop(0)
+            _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+            return
+        m_q = re.fullmatch(r"\s*(\d+)\s*(?:bottle|bottles|btl|pcs|nos)?\s*", text, re.IGNORECASE)
+        if m_q and int(m_q.group(1)) > 0:
+            entry = pending.pop(0)
+            sel = dict(entry.get("selected") or {})
+            if sel:
+                sel["quantity"] = int(m_q.group(1))
+                draft.setdefault("items", []).append(sel)
+                _recalc_percent_discount(draft)
+            _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+            return
+        if os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip():
+            _run_agent_turn(chat_id, user_id, user, sess, text=text)
+            return
+        tg.send_message(chat_id, "Valid bottle quantity likhein (e.g. `10`) ya button dabayein:")
+        return
+
     if state == "WAIT_PICK" and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
         _run_agent_turn(chat_id, user_id, user, sess, text=text)
         return
@@ -1076,6 +1151,18 @@ def _handle_callback(cb: dict[str, Any]) -> None:
     if sess.get("state") == "COMPLETED" and draft.get("doc_no") and not data.startswith("revise:") and not data.startswith("confirm:"):
         draft["_is_revision"] = True
 
+    if data == "revise:restore":
+        prev = sess.get("prev_draft")
+        if isinstance(prev, dict) and (prev.get("billed_to") or prev.get("items")):
+            sess["draft"] = prev
+            sess["prev_draft"] = None
+            sess["state"] = "CONFIRM"
+            save_user_session(user_id, sess)
+            _send_confirmation(chat_id, sess["draft"])
+        else:
+            tg.send_message(chat_id, "Restore karne ke liye koi purana draft nahi mila.")
+        return
+
     if data == "revise:open":
         if draft.get("doc_no"):
             draft["_is_revision"] = True
@@ -1138,6 +1225,21 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         _send_confirmation(chat_id, draft)
         return
 
+    if data.startswith("pickqty:"):
+        pending = draft.get("pending_matches", [])
+        if not pending:
+            _send_confirmation(chat_id, draft)
+            return
+        entry = pending.pop(0)
+        choice = data.split(":", 1)[1]
+        if choice != "skip" and entry.get("selected"):
+            sel = dict(entry["selected"])
+            sel["quantity"] = max(1, int(choice))
+            draft.setdefault("items", []).append(sel)
+            _recalc_percent_discount(draft)
+        _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+        return
+
     if data.startswith("pick:"):
         pending = draft.get("pending_matches", [])
         if not pending:
@@ -1149,8 +1251,22 @@ def _handle_callback(cb: dict[str, Any]) -> None:
             idx = int(choice)
             if 0 <= idx < len(entry["candidates"]):
                 sel = dict(entry["candidates"][idx])
-                sel["quantity"] = entry["quantity"]
-                draft["items"].append(sel)
+                if entry.get("quantity") is None:
+                    # User has not specified qty yet -> prompt quick-qty instead of guessing 1!
+                    pending.insert(0, {
+                        "raw_line": entry.get("raw_line", sel["display_name"]),
+                        "query": entry.get("query", sel["display_name"]),
+                        "pack_ml": int(sel.get("pack_size") or 0),
+                        "quantity": None,
+                        "status": "need_qty",
+                        "selected": sel,
+                        "candidates": [sel],
+                        "available_packs": entry.get("available_packs", []),
+                    })
+                else:
+                    sel["quantity"] = int(entry["quantity"])
+                    draft.setdefault("items", []).append(sel)
+                    _recalc_percent_discount(draft)
 
         _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
         return

@@ -58,17 +58,18 @@ _AGENT_SYSTEM_PROMPT = (
     "1. Understand natural Hindi, Hinglish, and English commands. Execute them directly using your tools.\n"
     "2. Call one or multiple tools together in one turn when needed:\n"
     "   - Set/edit client, event, venue, date, doc type -> `update_quotation_info`\n"
-    "   - Add bottles -> `add_liquor_items`\n"
+    "   - Add bottles -> `add_liquor_items` (convert '1L'/'1 liter' -> pack_ml=1000. IMPORTANT: set `quantity` ONLY if user stated a bottle count; omit `quantity` if not stated!)\n"
     "   - Change qty or delete item by index (#1, #2) or name -> `modify_or_remove_items`\n"
     "   - Set/replace/clear discount (INR or %), transport, marketing -> `set_charges` "
     "(e.g. '30000 instead of 20000' -> discount_inr=30000; '10% off' -> discount_percent=10)\n"
-    "   - User asks to check/see price only -> `search_rsbcl_catalog` (you may then add if user requested)\n"
-    "   - User asks to show/preview quotation ('quotation dikhao', 'summary', 'check karao') -> `show_quotation`\n"
+    "   - User asks to check/see price only -> `search_rsbcl_catalog`\n"
+    "   - User references a DIFFERENT/previous client's bill not in current `CTX.state` (e.g. 'Mr Rakesh ke bill mein discount update karo') -> call `load_client_quotation(client_name)` FIRST\n"
+    "   - User asks to show/preview/repeat quotation ('quotation dikhao', 'summary', 'wapis quotation do', 'pura quotation dikhao') -> `show_quotation`\n"
     "   - User asks to generate/confirm/re-issue PDF -> apply edits FIRST + call `generate_pdf_and_update_sheet`\n"
-    "   - User explicitly wants a brand new quotation -> `start_new_quotation`\n"
-    "3. NEVER invent MRPs, brand names, or totals — rely strictly on tool results.\n"
+    "   - Call `start_new_quotation` ONLY on explicit reset ('start fresh', 'naya bill shuru karo', '/new'). NEVER call it on 'wapis quotation do' or 'bura/pura quotation do'!\n"
+    "3. NEVER invent MRPs, brand names, pack sizes, or totals — rely strictly on tool results.\n"
     "4. Only decline unmistakably unrelated non-business chatter (jokes, weather, cricket, code). "
-    "If input is unclear while a draft is open, answer concisely in 1-2 Hindi/English lines about the active draft."
+    "If input is unclear while a draft is open, respond helpfully in 1-2 Hindi/English lines about the active draft."
 )
 
 _OFF_TOPIC_RE = re.compile(
@@ -250,9 +251,12 @@ def transcribe_voice(audio_bytes: bytes, mime_type: str = "audio/ogg") -> tuple[
 
 
 def _needs_second_agent_round(called_tools: list[str], results: list[dict[str, Any]]) -> bool:
-    """Skips redundant Round-2 LLM call unless lookup/failure requires follow-up reasoning."""
+    """Skips redundant Round-2 LLM call unless lookup/load/failure requires follow-up reasoning."""
     if "search_rsbcl_catalog" in called_tools:
         return True
+    if "load_client_quotation" in called_tools:
+        if len(called_tools) == 1 or any(not r.get("found") for r in results if "found" in r):
+            return True
     if any(r.get("ok") is False and r.get("ready") is False for r in results):
         return True
     return False

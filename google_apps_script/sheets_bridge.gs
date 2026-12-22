@@ -100,6 +100,93 @@ function doPost(e) {
       });
     }
 
+    if (body.action === 'find_order') {
+      const q = String(body.query || '').toLowerCase().trim().replace(/\s+/g, ' ');
+      if (!q) return jsonOut_({ ok: true, found: false });
+
+      const summarySheet = ss.getSheetByName('Orders_Summary');
+      const itemsSheet = ss.getSheetByName('Order_Items');
+      const sumVals = summarySheet.getDataRange().getValues();
+      const itemVals = itemsSheet.getDataRange().getValues();
+
+      const qTokens = q.replace(/\./g, ' ').split(' ').filter(t => t.length >= 3 && !['mr', 'mrs', 'ms', 'shri'].includes(t));
+      let matched = null;
+      for (let r = sumVals.length - 1; r >= 1; r--) {
+        const row = sumVals[r];
+        const client = String(row[3] || '').toLowerCase().trim().replace(/\s+/g, ' ');
+        const docNo = String(row[2] || '').toLowerCase().trim();
+        const directHit = (q === client || q === docNo || (q.length >= 3 && (client.includes(q) || q.includes(client))));
+        const tokenHit = qTokens.length > 0 && qTokens.every(t => client.replace(/\./g, ' ').includes(t));
+        if (directHit || tokenHit) {
+          matched = row;
+          break;
+        }
+      }
+      if (!matched) return jsonOut_({ ok: true, found: false });
+
+      const targetDoc = String(matched[2] || '');
+      const items = [];
+      for (let r = 1; r < itemVals.length; r++) {
+        const ir = itemVals[r];
+        if (String(ir[1] || '') === targetDoc) {
+          const packLbl = String(ir[6] || '');
+          const packDigits = parseInt(packLbl.replace(/\D/g, ''), 10) || 0;
+          items.push({
+            display_name: String(ir[5] || ''),
+            pack_label: packLbl,
+            pack_size: packDigits,
+            quantity: Number(ir[7] || 1),
+            mrp: Number(ir[8] || 0)
+          });
+        }
+      }
+
+      return jsonOut_({
+        ok: true,
+        found: true,
+        order: {
+          doc_title: String(matched[1] || 'QUOTATION'),
+          doc_no: targetDoc,
+          billed_to: String(matched[3] || ''),
+          event_name: String(matched[4] || ''),
+          event_venue: String(matched[5] || ''),
+          event_date: String(matched[6] || ''),
+          discount: Number(matched[10] || 0),
+          discount_percent: 0,
+          transportation: Number(matched[11] || 0),
+          marketing_cost: Number(matched[12] || 0),
+          items: items
+        }
+      });
+    }
+
+    if (body.action === 'sync_pricelist') {
+      const items = body.items || [];
+      let plSheet = ss.getSheetByName('RSBCL_Pricelist');
+      if (!plSheet) {
+        plSheet = ss.insertSheet('RSBCL_Pricelist');
+      } else {
+        plSheet.clear();
+      }
+      const headers = ['Sr No', 'Type', 'Brand Name', 'Display Name', 'Company', 'Pack (ML)', 'Pack Label', 'MRP'];
+      styleHeader_(plSheet, headers);
+      if (items.length > 0) {
+        const rows = items.map(it => [
+          it.srn || '',
+          it.type || '',
+          it.brand_name || '',
+          it.display_name || '',
+          it.company_name || '',
+          Number(it.pack_size || 0),
+          it.pack_label || '',
+          Number(it.mrp || 0)
+        ]);
+        plSheet.getRange(2, 1, rows.length, headers.length).setValues(rows);
+        plSheet.getRange(2, 8, rows.length, 1).setNumberFormat('₹#,##0.00');
+      }
+      return jsonOut_({ ok: true, count: items.length, sheet_url: ss.getUrl() });
+    }
+
     return jsonOut_({ ok: false, error: 'Unknown action' });
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err) });

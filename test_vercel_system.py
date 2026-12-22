@@ -331,6 +331,71 @@ def run_tests():
             assert "CONFIRMATION SUMMARY" in sent_msgs[-1][1]
     print("[PASS] Modal guards & ASK_EVENT_DATE fallback verified!")
 
+    # 6f. Strict Pack Validation (1L missing -> tell user), Missing Qty Picker (no silent 1), Client Memory & Restore!
+    from lib.brand_matcher import extract_pack_and_qty, match_brand_strict
+    assert extract_pack_and_qty("100 Pipers 1L 10") == ("100 Pipers", 1000, 10)
+    m_1l = match_brand_strict("100 Pipers", catalog["items"], pack_ml=1000)
+    assert m_1l["status"] == "pack_unavailable" and m_1l["available_packs"] == [180, 375, 750], m_1l
+    m_miss = match_brand_strict("NoSuchFakeBrand999", catalog["items"], pack_ml=750)
+    assert m_miss["status"] == "brand_not_found", m_miss
+
+    clear_user_session(1001)
+    sent_docs.clear()
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "edit_message_text", fake_edit_msg), \
+         patch.object(webhook_mod.tg, "answer_callback_query", fake_answer_cb), \
+         patch.object(webhook_mod.tg, "send_document", fake_send_doc), \
+         patch("lib.webhook_handler.log_order_to_sheet", fake_log_sheet):
+        # 1) Create and generate PDF for "Mr Rakesh" (saved to Redis recent orders!)
+        save_user_session(1001, {
+            "state": "CONFIRM",
+            "draft": {
+                "doc_title": "QUOTATION", "doc_no": "", "billed_to": "Mr Rakesh",
+                "event_name": "Gala", "event_venue": "Jaipur", "event_date": "05-Jan-2027",
+                "items": [{**lions_hits[0], "quantity": 10}],
+                "discount": 1000.0, "discount_percent": 0.0, "transportation": 0.0, "marketing_cost": 0.0,
+            },
+            "history": [],
+        })
+        webhook_mod.process_telegram_update({
+            "callback_query": {"id": "cb_rak", "from": {"id": 1001, "first_name": "Owner"}, "message": {"chat": {"id": 1001}, "message_id": 80}, "data": "confirm:generate"}
+        })
+        rakesh_doc = get_user_session(1001)["draft"]["doc_no"]
+
+        # 2) Switch to fresh draft & test 100 Pipers 1L -> pack_unavailable message + buttons!
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("start_new_quotation", {}), ex("add_liquor_items", {"items": [{"query": "100 Pipers", "pack_ml": 1000, "quantity": 5}]}), {"ok": True, "provider": "gemini", "tools": ["start_new_quotation", "add_liquor_items"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update(msg_u("naya quotation mein 100 pipers 1L 5 dalo"))
+            assert "1L (1000ML)" in sent_msgs[-1][1] and "750ML" in sent_msgs[-1][1], sent_msgs[-1][1]
+
+        # 3) Test qty=None exact match -> prompts qty instead of guessing 1, then pickqty:12 adds 12!
+        clear_user_session(1001)
+        save_user_session(1001, {"state": "ASK_ITEMS", "draft": {"doc_title": "QUOTATION", "doc_no": "", "billed_to": "Mr Anil", "event_name": "Party", "event_venue": "Jodhpur", "event_date": "01-Jan-2027", "items": [], "discount": 0.0, "discount_percent": 0.0, "transportation": 0.0, "marketing_cost": 0.0}, "history": []})
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("add_liquor_items", {"items": [{"query": "Lions Pride Fine Blended Whisky Edition Gold", "pack_ml": 750}]}), {"ok": True, "provider": "gemini", "tools": ["add_liquor_items"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update(msg_u("Lions Pride Fine Blended Whisky Edition Gold 750ml add karo"))
+            assert "Kitni bottles chahiye" in sent_msgs[-1][1], sent_msgs[-1][1]
+        webhook_mod.process_telegram_update({
+            "callback_query": {"id": "cb_q12", "from": {"id": 1001, "first_name": "Owner"}, "message": {"chat": {"id": 1001}, "message_id": 81}, "data": "pickqty:12"}
+        })
+        assert get_user_session(1001)["draft"]["items"][0]["quantity"] == 12
+
+        # 4) Test accidental reset + Restore button + loading "Mr Rakesh" from Redis memory!
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("start_new_quotation", {}), {"ok": True, "provider": "gemini", "tools": ["start_new_quotation"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update(msg_u("reset"))
+            assert "Restore" in str(sent_msgs[-1][2])
+        webhook_mod.process_telegram_update({
+            "callback_query": {"id": "cb_rest", "from": {"id": 1001, "first_name": "Owner"}, "message": {"chat": {"id": 1001}, "message_id": 82}, "data": "revise:restore"}
+        })
+        assert get_user_session(1001)["draft"]["billed_to"] == "Mr Anil"
+
+        # Now load "Mr Rakesh" from memory & update discount to 5000 WITHOUT losing Rakesh's items!
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("load_client_quotation", {"client_name": "Mr Rakesh"}), ex("set_charges", {"discount_inr": 5000}), {"ok": True, "provider": "gemini", "tools": ["load_client_quotation", "set_charges"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update(msg_u("Mr Rakesh ke bill mein discount 5000 update karo"))
+            loaded = get_user_session(1001)["draft"]
+            assert loaded["billed_to"] == "Mr Rakesh"
+            assert loaded["doc_no"] == rakesh_doc and loaded.get("_is_revision") is True
+            assert loaded["discount"] == 5000.0 and len(loaded["items"]) == 1
+    print("[PASS] Strict 1L unavailability, explicit qty picker, undo restore & Redis/Sheet client memory verified!")
+
     # 7. Verify Flask app.py routes for Vercel
     client = flask_app_mod.app.test_client()
     r1 = client.get("/")
