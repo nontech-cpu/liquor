@@ -214,16 +214,18 @@ def run_tests():
 
     with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
          patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")):
-        with patch.object(ai_mod, "_call_gemini", fake_gemini):
+        with patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Mohan Ji New Year Party 01-Jan-2027 Budweiser 330ml 960 discount 5000"), \
+             patch.object(ai_mod, "_call_gemini", fake_gemini):
             webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v2", "duration": 12, "file_size": 12000}}})
             assert "Event Venue" in sent_msgs[-1][1], sent_msgs[-1][1]
 
-        # Now simulate Gemini 429 -> automatic Groq Whisper + OSS-20B fallback remembering previous draft!
+        # Now simulate Gemini 429 -> automatic Groq Whisper + Qwen/OSS fallback remembering previous draft!
         with patch.object(ai_mod, "_call_gemini", fake_gemini_429), \
              patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Jaipur mein rakho aur Corona 330ml ke 100 add karo"), \
              patch.object(ai_mod, "_call_groq_extract") as mock_groq:
             def groq_side(api_key, ctx_json, transcript):
                 assert "Mohan Ji" in ctx_json, "Previous draft context missing!"
+                assert '"awaiting":"event_venue"' in ctx_json, ctx_json
                 return {
                     "intent": "quotation_update",
                     "doc_title": None, "billed_to": None, "event_name": None,
@@ -262,7 +264,8 @@ def run_tests():
                 "items_update_qty": [],
                 "items_remove": [],
             }
-        with patch.object(ai_mod, "_call_gemini", fake_gemini_misheard):
+        with patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Sprite 750ml 10"), \
+             patch.object(ai_mod, "_call_gemini", fake_gemini_misheard):
             webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v4", "duration": 5, "file_size": 8000}}})
             assert "Sprite" in sent_msgs[-1][1]
 
@@ -276,7 +279,8 @@ def run_tests():
                 "items_remove": [],
                 "discount_percent": 10,
             }
-        with patch.object(ai_mod, "_call_gemini", fake_gemini_lions):
+        with patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Lions Pride 750ml 10 aur 10 percent discount"), \
+             patch.object(ai_mod, "_call_gemini", fake_gemini_lions):
             webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v5", "duration": 6, "file_size": 9000}}})
             recent_block = "\n".join(m[1] for m in sent_msgs[-2:])
             assert "Suna:" in recent_block and "Lions Pride 750ml 10 aur 10 percent discount" in recent_block
@@ -284,6 +288,39 @@ def run_tests():
             assert "Sprite" not in sent_msgs[-1][1], "Stale pending match repeated!"
             assert "₹815" in sent_msgs[-1][1], sent_msgs[-1][1]  # 10% of (815 * 10 = 8150) = 815!
     print("[PASS] False-positive filter, stale pending reset, transcript echo & % discount verified!")
+
+    # 6e. Anti-hallucination: transcript reconciliation (Jodper -> Jodhpur, dropped discount) + ASK_EVENT_DATE deterministic fallback!
+    reconciled = ai_mod._reconcile_with_transcript(
+        {"intent": "quotation_update", "billed_to": "Rajesh", "event_venue": "Jodper", "discount": None, "event_date": "2027-01-01"},
+        "Update the discount to 10000 and update the name to Rajesh and the location to Jodhpur",
+    )
+    assert reconciled["discount"] == 10000.0, reconciled
+    assert reconciled["event_venue"] == "Jodhpur", reconciled
+    assert reconciled["event_date"] == "01-Jan-2027", reconciled
+
+    from lib.storage import save_user_session, get_user_session
+    clear_user_session(1001)
+    save_user_session(1001, {
+        "state": "ASK_EVENT_DATE",
+        "draft": {
+            "doc_title": "QUOTATION", "doc_no": "", "billed_to": "Ajesh",
+            "event_name": "New Year Party", "event_venue": "Jodhpur", "event_date": "",
+            "items": [{**lions_hits[0], "quantity": 10}],
+            "discount": 0.0, "discount_percent": 0.0, "transportation": 0.0, "marketing_cost": 0.0,
+        },
+        "history": [],
+    })
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")), \
+         patch.object(ai_mod, "_transcribe_groq_whisper", return_value="1st Jan 2027"), \
+         patch.object(ai_mod, "_call_gemini", return_value={"intent": "clarify", "items_add": [], "items_remove": [], "reply": "Date confirm karein"}):
+        webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v6", "duration": 3, "file_size": 5000}}})
+        s_now = get_user_session(1001)
+        assert s_now["draft"]["event_date"] == "01-Jan-2027", s_now
+        assert s_now["state"] == "CONFIRM", s_now
+        assert "CONFIRMATION SUMMARY" in sent_msgs[-1][1]
+        assert "🎤" not in s_now["history"][-1]["u"]
+    print("[PASS] Deterministic ASK_EVENT_DATE fallback & transcript reconciliation verified!")
 
     # 7. Verify Flask app.py routes for Vercel
     client = flask_app_mod.app.test_client()

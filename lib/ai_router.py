@@ -24,7 +24,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 MAX_VOICE_SECONDS = int(os.getenv("MAX_VOICE_SECONDS", "120") or "120")
 MAX_VOICE_BYTES = 2 * 1024 * 1024  # 2 MB cap
 
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-flash-latest")
+GEMINI_MODELS = ("gemini-3.5-flash-lite",)
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -32,17 +32,30 @@ GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_STT_MODELS = ("whisper-large-v3", "whisper-large-v3-turbo")
 GROQ_CHAT_MODELS = ("qwen/qwen3.8-27b", "openai/gpt-oss-20b")
 
+_STATE_AWAITING_MAP = {
+    "ASK_BILLED_TO": "billed_to",
+    "ASK_EVENT_NAME": "event_name",
+    "ASK_EVENT_VENUE": "event_venue",
+    "ASK_EVENT_DATE": "event_date",
+    "ASK_ITEMS": "items",
+    "WAIT_ADD_ITEMS": "items",
+    "ASK_CHARGES": "charges",
+    "WAIT_PICK": "pick_variant",
+    "WAIT_MANUAL_SEARCH": "items",
+}
+
 _SYSTEM_PROMPT = (
     "You are a strict JSON extractor for SWAROOP SINGH BHATI liquor quotations (Jaipur, India).\n"
     "RULES:\n"
     "1. Languages: ONLY Hindi/Hinglish and English. Other languages or off-topic talk -> intent='out_of_scope'.\n"
     "2. Domain: Only client/event details, liquor brands/pack ml/qty, discount (flat INR or %), transport/marketing charges, quotation/invoice type, price lookup, sheet/PDF.\n"
-    "3. Audio Hinglish accuracy: Write exact heard words in `transcript`. Match phonetic liquor brands accurately (e.g. Lions Pride, Blenders Pride, Royal Stag, McDowells, Old Monk, 100 Pipers, Budweiser, Corona, Hoegaarden, 1800 Tequila, Absolut, Jack Daniels, Magic Moments, Signature, Black Dog, Bacardi, Kingfisher).\n"
-    "4. Context memory: Respect `state` and `recent` turns. Use `items_add` for new items, `items_update_qty` to change existing item qty, `items_remove` to delete, `discount` for flat INR (0 to remove), `discount_percent` for % discount (e.g. '10% discount' -> discount_percent=10).\n"
-    "5. Keep `reply` <= 1-2 short Hindi/English lines. Never invent MRPs. Output ONLY valid JSON:\n"
+    "3. Delta-only & zero hallucination: Return ONLY fields explicitly set/changed in THIS message; keep ALL unchanged `state` fields as null. Preserve exact names/cities/dates from MSG/transcript.\n"
+    "4. If `CTX.awaiting` is set (e.g. 'event_date', 'billed_to', 'event_venue', 'charges') and user gives a short reply (e.g. '1st Jan 2027', 'Jaipur', '5000'), map it to that awaited field with intent='quotation_update'.\n"
+    "5. Brands hint: Lions Pride, Blenders Pride, Royal Stag, McDowells, Old Monk, 100 Pipers, Budweiser, Corona, Hoegaarden, 1800 Tequila, Absolut, Jack Daniels, Magic Moments, Signature, Black Dog, Bacardi, Kingfisher.\n"
+    "6. Keep `reply` <= 1-2 short Hindi/English lines. Never invent MRPs. Output ONLY valid JSON:\n"
     "intent ('quotation_update'|'search'|'confirm_pdf'|'cancel'|'out_of_scope'|'clarify'), "
     "transcript (str|null), doc_title ('QUOTATION'|'INVOICE'|null), billed_to (str|null), event_name (str|null), "
-    "event_venue (str|null), event_date (str|null), "
+    "event_venue (str|null), event_date (str|null, prefer DD-MMM-YYYY), "
     "items_add ([{query:str, pack_ml:int|null, quantity:int}]), "
     "items_update_qty ([{query:str, quantity:int}]), items_remove ([str]), "
     "discount (number|null), discount_percent (number|null), transportation (number|null), marketing_cost (number|null), "
@@ -115,8 +128,12 @@ def is_obvious_off_topic(text: str) -> bool:
     return bool(_OFF_TOPIC_RE.search(t) and not _DOMAIN_HINTS_RE.search(t))
 
 
-def compact_context(draft: dict[str, Any] | None, history: list[dict[str, str]] | None) -> str:
-    """Builds minimal JSON context (~80-150 tokens) of active draft + last 2 turns."""
+def compact_context(
+    draft: dict[str, Any] | None,
+    history: list[dict[str, str]] | None,
+    state: str | None = None,
+) -> str:
+    """Builds minimal JSON context (~90-160 tokens) of active draft, awaited field & last 2 turns."""
     d = draft or {}
     snap: dict[str, Any] = {}
     for k in ("doc_title", "billed_to", "event_name", "event_venue", "event_date"):
@@ -132,6 +149,8 @@ def compact_context(draft: dict[str, Any] | None, history: list[dict[str, str]] 
         "today": datetime.now(IST).strftime("%d-%b-%Y"),
         "state": snap,
     }
+    if state and state in _STATE_AWAITING_MAP:
+        ctx["awaiting"] = _STATE_AWAITING_MAP[state]
     if history:
         ctx["recent"] = [
             {"u": str(h.get("u", ""))[:120], "b": str(h.get("b", ""))[:120]}
@@ -184,14 +203,14 @@ def _call_gemini(
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": 0.0,
-            "maxOutputTokens": 320,
+            "maxOutputTokens": 450,
             "responseMimeType": "application/json",
             "responseSchema": _GEMINI_SCHEMA,
-            "thinkingConfig": {"thinkingLevel": "minimal"},
+            "thinkingConfig": {"thinkingLevel": "low"},
         },
     }
     last_err: Exception | None = None
-    with _http_client(22.0) as c:
+    with _http_client(12.0) as c:
         for model in GEMINI_MODELS:
             try:
                 resp = c.post(f"{GEMINI_BASE_URL}/{model}:generateContent?key={api_key}", json=payload)
@@ -283,15 +302,124 @@ def _call_groq_extract(api_key: str, context_json: str, text: str) -> dict[str, 
     raise RuntimeError(f"Groq extraction failed: {last_err}")
 
 
+_CMD_WORDS = {
+    "update", "change", "set", "name", "client", "location", "venue", "event", "date",
+    "discount", "transport", "transportation", "marketing", "cost", "percent", "bottle",
+    "bottles", "add", "remove", "delete", "karo", "kardo", "banao", "lagao", "please",
+}
+
+
+def normalize_date_str(raw: str | None) -> str | None:
+    """Normalizes ISO or common human dates into consistent `DD-MMM-YYYY` format."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            return datetime.strptime(s, "%Y-%m-%d").strftime("%d-%b-%Y")
+        except ValueError:
+            pass
+    cleaned = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", s, flags=re.IGNORECASE).strip()
+    for fmt in ("%d %b %Y", "%d %B %Y", "%d-%b-%Y", "%d-%B-%Y", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(cleaned, fmt).strftime("%d-%b-%Y")
+        except ValueError:
+            continue
+    return s
+
+
+def _reconcile_with_transcript(data: dict[str, Any], transcript: str) -> dict[str, Any]:
+    """
+    Deterministic post-parse guard against LLM field drops and phonetic spelling drift.
+    Never calls any LLM.
+    """
+    t = (transcript or "").strip()
+    if not t:
+        return data
+
+    # 1. Recover dropped discount / % discount
+    if data.get("discount") is None and data.get("discount_percent") is None:
+        m_pct = re.search(
+            r"(?:(\d+(?:\.\d+)?)\s*(?:%|percent)\s*(?:ka\s*)?(?:discount|off)|(?:discount|off)\s*(?:to|of|by)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent))",
+            t,
+            re.IGNORECASE,
+        )
+        if m_pct:
+            data["discount_percent"] = float(m_pct.group(1) or m_pct.group(2))
+            if data.get("intent") == "clarify":
+                data["intent"] = "quotation_update"
+        else:
+            m_flat = re.search(
+                r"(?:discount|disc)\s*(?:to|of|is|=|:|ko)?\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:%|percent))",
+                t,
+                re.IGNORECASE,
+            ) or re.search(r"(?:₹|rs\.?)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:ka\s*)?discount", t, re.IGNORECASE)
+            if m_flat:
+                val = (m_flat.group(1) or "").replace(",", "")
+                if val:
+                    data["discount"] = float(val)
+                    if data.get("intent") == "clarify":
+                        data["intent"] = "quotation_update"
+
+    # 2. Recover dropped transportation / marketing cost
+    if data.get("transportation") is None:
+        m_tr = re.search(
+            r"transport(?:ation)?\s*(?:cost|charge|charges)?\s*(?:to|of|is|=|:|ko)?\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)",
+            t,
+            re.IGNORECASE,
+        )
+        if m_tr:
+            data["transportation"] = float(m_tr.group(1).replace(",", ""))
+    if data.get("marketing_cost") is None:
+        m_mk = re.search(
+            r"marketing\s*(?:cost|charge|charges)?\s*(?:to|of|is|=|:|ko)?\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)",
+            t,
+            re.IGNORECASE,
+        )
+        if m_mk:
+            data["marketing_cost"] = float(m_mk.group(1).replace(",", ""))
+
+    # 3. Snap misspelled venue/client tokens (e.g. 'Jodper' -> 'Jodhpur') to exact transcript words
+    import difflib
+    t_words = [w for w in re.findall(r"[A-Za-z]{3,}", t) if w.lower() not in _CMD_WORDS]
+    for fld in ("event_venue", "billed_to"):
+        val = data.get(fld)
+        if not isinstance(val, str) or not val.strip() or not t_words:
+            continue
+        fixed_words = []
+        changed = False
+        for w in val.split():
+            if not w.isalpha() or any(w.lower() == tw.lower() for tw in t_words):
+                fixed_words.append(w)
+                continue
+            best_tw = max(t_words, key=lambda tw: difflib.SequenceMatcher(None, w.lower(), tw.lower()).ratio())
+            if difflib.SequenceMatcher(None, w.lower(), best_tw.lower()).ratio() >= 0.72:
+                fixed_words.append(best_tw if best_tw[0].isupper() else best_tw.title())
+                changed = True
+            else:
+                fixed_words.append(w)
+        if changed:
+            data[fld] = " ".join(fixed_words)
+
+    # 4. Normalize event_date formatting consistently
+    if isinstance(data.get("event_date"), str) and data["event_date"].strip():
+        data["event_date"] = normalize_date_str(data["event_date"])
+
+    return data
+
+
 def route_ai_extract(
     draft: dict[str, Any] | None = None,
     history: list[dict[str, str]] | None = None,
     text: str | None = None,
     audio_bytes: bytes | None = None,
     mime_type: str = "audio/ogg",
+    state: str | None = None,
 ) -> dict[str, Any]:
     """
-    Routes voice or natural-language input through Gemini (Primary) -> Groq (Fallback).
+    Production 2-stage router:
+    - Voice: Groq whisper-large-v3 STT (~0.6s, full Hinglish accuracy) -> Gemini 3.5 Flash-Lite / Groq Qwen JSON
+    - Fallback: If Groq STT is unavailable/fails, uses Gemini native audio; if Gemini JSON fails, uses Groq Qwen.
     """
     if text and not audio_bytes and is_obvious_off_topic(text):
         return {
@@ -306,26 +434,54 @@ def route_ai_extract(
             },
         }
 
-    ctx_json = compact_context(draft, history)
+    ctx_json = compact_context(draft, history, state=state)
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
 
     errors: list[str] = []
+    stt_transcript: str | None = None
 
-    # 1. Primary: Gemini 3.5 Flash-Lite
+    # Step 1 for Voice: Dedicated Whisper-large-v3 transcription prevents mid-sentence truncation & city mangling
+    if audio_bytes is not None and groq_key and "PASTE" not in groq_key:
+        try:
+            ext = "wav" if "wav" in (mime_type or "").lower() else "ogg"
+            stt_transcript = _transcribe_groq_whisper(groq_key, audio_bytes, filename=f"voice.{ext}")
+            if is_obvious_off_topic(stt_transcript):
+                return {
+                    "ok": True,
+                    "provider": "groq_stt_guard",
+                    "transcript": stt_transcript,
+                    "data": {
+                        "intent": "out_of_scope",
+                        "items_add": [],
+                        "items_remove": [],
+                        "reply": "Sirf liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye bolein.",
+                    },
+                }
+        except Exception as exc:
+            errors.append(f"stt:{exc}")
+            stt_transcript = None
+
+    clean_text = stt_transcript if stt_transcript is not None else text
+
+    # Step 2a (Primary): Gemini 3.5 Flash-Lite
     if gemini_key and "PASTE" not in gemini_key:
         try:
-            data = _call_gemini(gemini_key, ctx_json, text=text, audio_bytes=audio_bytes, mime_type=mime_type)
-            heard = str(data.get("transcript") or text or "").strip()
+            if clean_text is not None:
+                data = _call_gemini(gemini_key, ctx_json, text=clean_text)
+            else:
+                data = _call_gemini(gemini_key, ctx_json, audio_bytes=audio_bytes, mime_type=mime_type)
+            heard = str(clean_text or data.get("transcript") or "").strip()
+            data = _reconcile_with_transcript(data, heard)
             return {"ok": True, "provider": "gemini", "transcript": heard, "data": data}
         except Exception as exc:
             errors.append(f"gemini:{exc}")
 
-    # 2. Fallback: Groq Whisper + Groq Structured JSON
+    # Step 2b (Fallback): Groq Whisper (if not already run) + Groq Qwen/OSS JSON
     if groq_key and "PASTE" not in groq_key:
         try:
-            transcript = text or ""
-            if audio_bytes is not None:
+            transcript = clean_text or ""
+            if not transcript and audio_bytes is not None:
                 transcript = _transcribe_groq_whisper(groq_key, audio_bytes)
                 if is_obvious_off_topic(transcript):
                     return {
@@ -340,6 +496,7 @@ def route_ai_extract(
                         },
                     }
             data = _call_groq_extract(groq_key, ctx_json, transcript)
+            data = _reconcile_with_transcript(data, transcript)
             return {"ok": True, "provider": "groq", "transcript": transcript, "data": data}
         except Exception as exc:
             errors.append(f"groq:{exc}")

@@ -22,7 +22,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from lib import telegram_api as tg
-from lib.ai_router import MAX_VOICE_BYTES, MAX_VOICE_SECONDS, is_obvious_off_topic, route_ai_extract
+from lib.ai_router import MAX_VOICE_BYTES, MAX_VOICE_SECONDS, is_obvious_off_topic, normalize_date_str, route_ai_extract
 from lib.brand_matcher import normalize_text, parse_and_match_lines, search_brands
 from lib.iems_sync import export_pricelist_excel_bytes, sync_rsbcl_prices
 from lib.pdf_reportlab import compute_totals, format_inr, generate_pdf_bytes, number_to_words_inr
@@ -122,32 +122,102 @@ def _next_missing_field(draft: dict[str, Any]) -> str | None:
     return None
 
 
-def _prompt_next_missing_or_confirm(chat_id: int, user_id: int, sess: dict[str, Any], summary_prefix: str = "") -> None:
+_DATE_HINT_RE = re.compile(
+    r"\b(today|aaj|kal|tomorrow|\d{1,4}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}(?:st|nd|rd|th)?\s+"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|"
+    r"january|february|march|april|june|july|august|september|october|november|december))\b",
+    re.IGNORECASE,
+)
+
+
+def _apply_awaited_state_fallback(
+    cur_state: str | None,
+    draft: dict[str, Any],
+    user_label: str,
+    data: dict[str, Any],
+    updates_summary: list[str],
+) -> None:
+    """
+    Deterministic backup when bot is awaiting a specific single field (e.g. ASK_EVENT_DATE)
+    and LLM omits the field despite a clear user answer.
+    """
+    if updates_summary or data.get("items_add") or data.get("items_remove"):
+        return
+    if data.get("intent") not in {"quotation_update", "clarify"}:
+        return
+    raw = (user_label or "").strip()
+    if not raw or raw == "(voice)":
+        return
+    low = raw.lower()
+
+    if cur_state == "ASK_EVENT_DATE":
+        if any(w in low.split() for w in ("today", "aaj")):
+            val = datetime.now(IST).strftime("%d-%b-%Y")
+            draft["event_date"] = val
+            updates_summary.append(f"Date: {val}")
+        elif _DATE_HINT_RE.search(raw):
+            val = normalize_date_str(raw) or raw
+            draft["event_date"] = val
+            updates_summary.append(f"Date: {val}")
+    elif cur_state in {"ASK_EVENT_NAME", "ASK_EVENT_VENUE"}:
+        fld = "event_name" if cur_state == "ASK_EVENT_NAME" else "event_venue"
+        lbl = "Event" if fld == "event_name" else "Venue"
+        if low in {"-", "skip", "none", "nahi", "no", "skip karo"}:
+            draft[fld] = ""
+            if fld not in draft.setdefault("skipped_fields", []):
+                draft["skipped_fields"].append(fld)
+            updates_summary.append(f"Skipped {lbl}")
+        elif len(raw) <= 80:
+            draft[fld] = raw
+            updates_summary.append(f"{lbl}: {raw}")
+    elif cur_state == "ASK_BILLED_TO" and len(raw) <= 80:
+        draft["billed_to"] = raw
+        updates_summary.append(f"Client: {raw}")
+    elif cur_state == "ASK_CHARGES":
+        if any(k in low for k in ("no", "none", "zero", "nahi", "0")) and not re.search(r"[1-9]", low):
+            draft["discount_percent"] = 0.0
+            draft["discount"] = 0.0
+            draft["transportation"] = 0.0
+            draft["marketing_cost"] = 0.0
+            updates_summary.append("Charges: ₹0")
+        elif re.search(r"\d", low):
+            _apply_charges_text(draft, raw)
+            updates_summary.append("Charges updated")
+
+
+def _prompt_next_missing_or_confirm(
+    chat_id: int,
+    user_id: int,
+    sess: dict[str, Any],
+    summary_prefix: str = "",
+    history_user_msg: str = "",
+) -> None:
     draft = sess["draft"]
     missing = _next_missing_field(draft)
     prefix = f"{summary_prefix}\n\n" if summary_prefix else ""
+    hist_u = history_user_msg or "update"
 
     if missing == "billed_to":
         sess["state"] = "ASK_BILLED_TO"
-        _record_turn(sess, summary_prefix or "update", "Ask BILLED TO")
+        _record_turn(sess, hist_u, "Ask BILLED TO")
         save_user_session(user_id, sess)
         tg.send_message(chat_id, f"{prefix}👤 *Client / Billed To* ka naam bolein ya likhein:")
         return
     if missing == "event_name":
         sess["state"] = "ASK_EVENT_NAME"
-        _record_turn(sess, summary_prefix or "update", "Ask Event Name")
+        _record_turn(sess, hist_u, "Ask Event Name")
         save_user_session(user_id, sess)
         tg.send_message(chat_id, f"{prefix}🎪 *Event Name* bolein ya likhein (skip ke liye `-` likhein):")
         return
     if missing == "event_venue":
         sess["state"] = "ASK_EVENT_VENUE"
-        _record_turn(sess, summary_prefix or "update", "Ask Event Venue")
+        _record_turn(sess, hist_u, "Ask Event Venue")
         save_user_session(user_id, sess)
         tg.send_message(chat_id, f"{prefix}📍 *Event Venue* bolein ya likhein (skip ke liye `-` likhein):")
         return
     if missing == "event_date":
         sess["state"] = "ASK_EVENT_DATE"
-        _record_turn(sess, summary_prefix or "update", "Ask Event Date")
+        _record_turn(sess, hist_u, "Ask Event Date")
         save_user_session(user_id, sess)
         tg.send_message(
             chat_id,
@@ -157,13 +227,13 @@ def _prompt_next_missing_or_confirm(chat_id: int, user_id: int, sess: dict[str, 
         return
     if missing == "items":
         sess["state"] = "ASK_ITEMS"
-        _record_turn(sess, summary_prefix or "update", "Ask Items")
+        _record_turn(sess, hist_u, "Ask Items")
         save_user_session(user_id, sess)
         tg.send_message(chat_id, f"{prefix}🍾 *Liquor Items & Qty* bolein ya likhein (e.g. `Budweiser 330ml 960`):")
         return
 
     sess["state"] = "CONFIRM"
-    _record_turn(sess, summary_prefix or "update", "Show Confirmation")
+    _record_turn(sess, hist_u, "Show Confirmation")
     save_user_session(user_id, sess)
     if summary_prefix:
         tg.send_message(chat_id, summary_prefix)
@@ -429,8 +499,10 @@ def _apply_ai_result(
 
     data = ai_res["data"]
     intent = data.get("intent")
+    cur_state = sess.get("state")
     draft = sess.setdefault("draft", _new_draft())
-    heard_line = f"🎤 *Suna:* _{user_label}_\n" if is_voice and user_label and user_label != "(voice)" else ""
+    safe_heard = (user_label or "").replace("_", " ").replace("*", "").replace("`", "")
+    heard_line = f"🎤 *Suna:* _{safe_heard}_\n" if is_voice and safe_heard and safe_heard != "(voice)" else ""
 
     if intent == "out_of_scope":
         reply = data.get("reply") or "Sirf Swaroop Singh Bhati liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye message karein."
@@ -468,9 +540,9 @@ def _apply_ai_result(
             _prompt_next_missing_or_confirm(chat_id, user_id, sess, f"{heard_line}Pehle baki details poori karein:")
         return
 
-    # Merge quotation_update / clarify deltas into active draft
+    # Merge quotation_update / clarify deltas into active draft (only record actual changes)
     updates_summary: list[str] = []
-    if data.get("doc_title") in {"QUOTATION", "INVOICE"}:
+    if data.get("doc_title") in {"QUOTATION", "INVOICE"} and data["doc_title"] != draft.get("doc_title"):
         draft["doc_title"] = data["doc_title"]
         updates_summary.append(f"Type: {data['doc_title']}")
     for fld, lbl in [
@@ -481,8 +553,10 @@ def _apply_ai_result(
     ]:
         val = data.get(fld)
         if isinstance(val, str) and val.strip():
-            draft[fld] = val.strip()
-            updates_summary.append(f"{lbl}: {val.strip()}")
+            clean_val = normalize_date_str(val.strip()) if fld == "event_date" else val.strip()
+            if clean_val and str(draft.get(fld) or "").strip() != clean_val:
+                draft[fld] = clean_val
+                updates_summary.append(f"{lbl}: {clean_val}")
 
     # Update quantity of existing items
     for u_req in data.get("items_update_qty") or []:
@@ -491,7 +565,7 @@ def _apply_ai_result(
         if not uq_norm:
             continue
         for it in draft.get("items", []):
-            if uq_norm in normalize_text(it["display_name"]):
+            if uq_norm in normalize_text(it["display_name"]) and int(it["quantity"]) != new_qty:
                 it["quantity"] = new_qty
                 updates_summary.append(f"{it['display_name']} qty={new_qty}")
 
@@ -546,13 +620,16 @@ def _apply_ai_result(
     # Charges & Discounts (compute % discount after item deltas so gross is current)
     if data.get("discount_percent") is not None:
         pct = max(0.0, float(data["discount_percent"]))
-        draft["discount_percent"] = pct
-        _recalc_percent_discount(draft)
-        updates_summary.append(f"Discount: {pct:g}% (₹{draft['discount']:,.0f})")
+        if float(draft.get("discount_percent") or 0) != pct or pct > 0:
+            draft["discount_percent"] = pct
+            _recalc_percent_discount(draft)
+            updates_summary.append(f"Discount: {pct:g}% (₹{draft['discount']:,.0f})")
     elif data.get("discount") is not None:
-        draft["discount_percent"] = 0.0
-        draft["discount"] = max(0.0, float(data["discount"]))
-        updates_summary.append(f"Discount: ₹{draft['discount']:,.0f}")
+        new_d = max(0.0, float(data["discount"]))
+        if float(draft.get("discount") or 0) != new_d or float(draft.get("discount_percent") or 0) != 0.0:
+            draft["discount_percent"] = 0.0
+            draft["discount"] = new_d
+            updates_summary.append(f"Discount: ₹{draft['discount']:,.0f}")
     else:
         _recalc_percent_discount(draft)
 
@@ -562,8 +639,13 @@ def _apply_ai_result(
     ]:
         val = data.get(ch_k)
         if val is not None:
-            draft[ch_k] = max(0.0, float(val))
-            updates_summary.append(f"{ch_lbl}: ₹{draft[ch_k]:,.0f}")
+            new_v = max(0.0, float(val))
+            if float(draft.get(ch_k) or 0) != new_v:
+                draft[ch_k] = new_v
+                updates_summary.append(f"{ch_lbl}: ₹{draft[ch_k]:,.0f}")
+
+    # Deterministic fallback when bot specifically awaited a field (e.g. ASK_EVENT_DATE) & LLM dropped it
+    _apply_awaited_state_fallback(cur_state, draft, user_label, data, updates_summary)
 
     draft["pending_matches"] = ambiguous
     save_user_session(user_id, sess)
@@ -587,7 +669,7 @@ def _apply_ai_result(
         return
 
     prefix = f"{heard_line}✅ *Updated:* {', '.join(updates_summary[:5])}" if updates_summary else heard_line.strip()
-    _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix=prefix)
+    _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix=prefix, history_user_msg=user_label)
 
 
 def _handle_voice(msg: dict[str, Any]) -> None:
@@ -634,6 +716,7 @@ def _handle_voice(msg: dict[str, Any]) -> None:
         history=sess.get("history"),
         audio_bytes=audio_bytes,
         mime_type=mime_type,
+        state=sess.get("state"),
     )
     transcript = str(ai_res.get("transcript") or "(voice)").strip()
     _apply_ai_result(chat_id, user_id, user, sess, ai_res, transcript, is_voice=True)
@@ -800,7 +883,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
             else:
                 _send_confirmation(chat_id, sess["draft"])
             return
-        ai_res = route_ai_extract(draft=sess.get("draft"), history=sess.get("history"), text=text)
+        ai_res = route_ai_extract(draft=sess.get("draft"), history=sess.get("history"), text=text, state=state)
         _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
         return
 
@@ -830,8 +913,8 @@ def _handle_message(msg: dict[str, Any]) -> None:
         return
 
     if state == "ASK_EVENT_DATE":
-        draft["event_date"] = text
-        _prompt_next_missing_or_confirm(chat_id, user_id, sess)
+        draft["event_date"] = normalize_date_str(text) or text
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess, history_user_msg=text)
         return
 
     if state in {"ASK_ITEMS", "WAIT_ADD_ITEMS"}:
@@ -852,7 +935,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
             return
 
         if _nl_text_override(text) and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-            ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text)
+            ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text, state=state)
             _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
             return
 
@@ -876,11 +959,15 @@ def _handle_message(msg: dict[str, Any]) -> None:
         return
 
     if state == "WAIT_PICK" and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-        ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text)
+        ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text, state=state)
         _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
         return
 
     if state == "WAIT_MANUAL_SEARCH":
+        if _nl_text_override(text) and (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
+            ai_res = route_ai_extract(draft=draft, history=sess.get("history"), text=text, state=state)
+            _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
+            return
         pending = draft.get("pending_matches", [])
         if not pending:
             sess["state"] = "CONFIRM"
@@ -1030,6 +1117,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
     if data == "items:undo":
         if draft.get("items"):
             removed = draft["items"].pop()
+            _recalc_percent_discount(draft)
             tg.send_message(chat_id, f"↩️ Removed: *{removed['display_name']}*")
         if draft.get("items"):
             _send_cart_and_continue(chat_id, user_id, sess)
@@ -1138,6 +1226,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         elif op == "del":
             if 0 <= idx < len(draft["items"]):
                 draft["items"].pop(idx)
+                _recalc_percent_discount(draft)
             sess["state"] = "CONFIRM"
             save_user_session(user_id, sess)
             _send_confirmation(chat_id, draft, message_id=msg_id)
