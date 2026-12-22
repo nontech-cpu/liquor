@@ -22,7 +22,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from lib import telegram_api as tg
-from lib.brand_matcher import parse_and_match_lines, search_brands
+from lib.ai_router import MAX_VOICE_BYTES, MAX_VOICE_SECONDS, is_obvious_off_topic, route_ai_extract
+from lib.brand_matcher import normalize_text, parse_and_match_lines, search_brands
 from lib.iems_sync import export_pricelist_excel_bytes, sync_rsbcl_prices
 from lib.pdf_reportlab import compute_totals, format_inr, generate_pdf_bytes, number_to_words_inr
 from lib.sheets_client import (
@@ -76,7 +77,78 @@ def _new_draft() -> dict[str, Any]:
         "pending_matches": [],
         "edit_target": None,
         "asked_charges": False,
+        "skipped_fields": [],
     }
+
+
+def _record_turn(sess: dict[str, Any], user_msg: str, bot_msg: str) -> None:
+    hist = sess.setdefault("history", [])
+    hist.append({"u": str(user_msg)[:120], "b": str(bot_msg)[:120]})
+    if len(hist) > 2:
+        sess["history"] = hist[-2:]
+
+
+def _next_missing_field(draft: dict[str, Any]) -> str | None:
+    skipped = set(draft.get("skipped_fields") or [])
+    if not str(draft.get("billed_to") or "").strip():
+        return "billed_to"
+    if not str(draft.get("event_name") or "").strip() and "event_name" not in skipped:
+        return "event_name"
+    if not str(draft.get("event_venue") or "").strip() and "event_venue" not in skipped:
+        return "event_venue"
+    if not str(draft.get("event_date") or "").strip():
+        return "event_date"
+    if not draft.get("items"):
+        return "items"
+    return None
+
+
+def _prompt_next_missing_or_confirm(chat_id: int, user_id: int, sess: dict[str, Any], summary_prefix: str = "") -> None:
+    draft = sess["draft"]
+    missing = _next_missing_field(draft)
+    prefix = f"{summary_prefix}\n\n" if summary_prefix else ""
+
+    if missing == "billed_to":
+        sess["state"] = "ASK_BILLED_TO"
+        _record_turn(sess, summary_prefix or "update", "Ask BILLED TO")
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, f"{prefix}👤 *Client / Billed To* ka naam bolein ya likhein:")
+        return
+    if missing == "event_name":
+        sess["state"] = "ASK_EVENT_NAME"
+        _record_turn(sess, summary_prefix or "update", "Ask Event Name")
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, f"{prefix}🎪 *Event Name* bolein ya likhein (skip ke liye `-` likhein):")
+        return
+    if missing == "event_venue":
+        sess["state"] = "ASK_EVENT_VENUE"
+        _record_turn(sess, summary_prefix or "update", "Ask Event Venue")
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, f"{prefix}📍 *Event Venue* bolein ya likhein (skip ke liye `-` likhein):")
+        return
+    if missing == "event_date":
+        sess["state"] = "ASK_EVENT_DATE"
+        _record_turn(sess, summary_prefix or "update", "Ask Event Date")
+        save_user_session(user_id, sess)
+        tg.send_message(
+            chat_id,
+            f"{prefix}📅 *Event Date* bolein ya likhein (e.g. `25-Dec-2026`), ya Today dabayein:",
+            reply_markup={"inline_keyboard": [[{"text": "📅 Today", "callback_data": "date:today"}]]},
+        )
+        return
+    if missing == "items":
+        sess["state"] = "ASK_ITEMS"
+        _record_turn(sess, summary_prefix or "update", "Ask Items")
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, f"{prefix}🍾 *Liquor Items & Qty* bolein ya likhein (e.g. `Budweiser 330ml 960`):")
+        return
+
+    sess["state"] = "CONFIRM"
+    _record_turn(sess, summary_prefix or "update", "Show Confirmation")
+    save_user_session(user_id, sess)
+    if summary_prefix:
+        tg.send_message(chat_id, summary_prefix)
+    _send_confirmation(chat_id, draft)
 
 
 def _format_confirmation_text(draft: dict[str, Any]) -> str:
@@ -235,7 +307,259 @@ def _apply_charges_text(draft: dict[str, Any], text: str) -> None:
             draft["marketing_cost"] = nums[2]
 
 
+def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], draft: dict[str, Any], msg_id: int | None = None) -> None:
+    if not draft.get("items"):
+        tg.send_message(chat_id, "⚠️ Kam se kam 1 item add karein before generating PDF.")
+        return
+    if msg_id is not None:
+        tg.edit_message_text(chat_id, msg_id, "⏳ Design #3 PDF generate aur Google Sheet update ho rahi hai...", parse_mode="")
+    else:
+        tg.send_message(chat_id, "⏳ Design #3 PDF generate aur Google Sheet update ho rahi hai...", parse_mode="")
+
+    if not draft.get("doc_no"):
+        draft["doc_no"] = next_doc_no(str(draft.get("doc_title") or "QUOTATION"))
+
+    pdf_bytes = generate_pdf_bytes(draft)
+    safe_client = "".join(c if c.isalnum() or c in " -_" else "_" for c in str(draft.get("billed_to") or "Client")).strip()
+    filename = f"{draft['doc_no']}_{safe_client[:28]}.pdf"
+
+    totals = compute_totals(draft)
+    created_by = f"{user.get('first_name', '')} ({user_id})".strip()
+
+    sheet_status = ""
+    sheet_btn = None
+    try:
+        sres = log_order_to_sheet(draft, created_by=created_by)
+        if sres.get("ok") and sres.get("sheet_url"):
+            s_url = sres["sheet_url"]
+            tag = "🆕 Google Sheet auto-created & order logged!" if sres.get("created_now") else "📊 Google Sheet updated!"
+            sheet_status = f"\n{tag}\n{s_url}"
+            sheet_btn = {"inline_keyboard": [[{"text": "📊 Open Google Sheet", "url": s_url}]]}
+        elif sres.get("ok") and sres.get("local_path"):
+            sheet_status = "\n📊 Saved to local Sheet (local_orders_preview.xlsx — /sheet bhej kar download karein)"
+        elif not sres.get("skipped"):
+            sheet_status = f"\n⚠️ Sheet log error: {sres.get('error')}"
+    except Exception as exc:
+        sheet_status = f"\n⚠️ Sheet log failed: {exc}"
+
+    tg.send_document(
+        chat_id,
+        filename,
+        pdf_bytes,
+        caption=(
+            f"✅ {draft['doc_title']} Ready: {draft['doc_no']}\n"
+            f"Client: {draft['billed_to']}\n"
+            f"Total: {format_inr(totals['total'])}"
+            f"{sheet_status}"
+        ),
+        parse_mode="",
+        reply_markup=sheet_btn,
+    )
+    clear_user_session(user_id)
+
+
+def _apply_ai_result(
+    chat_id: int,
+    user_id: int,
+    user: dict[str, Any],
+    sess: dict[str, Any],
+    ai_res: dict[str, Any],
+    user_label: str,
+) -> None:
+    if not ai_res.get("ok"):
+        if ai_res.get("reason") == "no_keys":
+            tg.send_message(chat_id, "⚠️ Voice AI keys set nahi hain. `/new` se type karein ya keyboard mic use karein.")
+        else:
+            tg.send_message(chat_id, "⚠️ Voice service abhi busy hai. Phone keyboard mic se text bhejein ya `/new` use karein.")
+        return
+
+    data = ai_res["data"]
+    intent = data.get("intent")
+    draft = sess.setdefault("draft", _new_draft())
+
+    if intent == "out_of_scope":
+        reply = data.get("reply") or "Sirf Swaroop Singh Bhati liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye message karein."
+        _record_turn(sess, user_label, reply)
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, reply)
+        return
+
+    if intent == "cancel":
+        clear_user_session(user_id)
+        tg.send_message(chat_id, "❌ Current draft cancel ho gaya. Naya shuru karne ke liye `/new` likhein.")
+        return
+
+    if intent == "search":
+        q = str(data.get("search_query") or user_label).strip()
+        catalog = get_pricelist()
+        matches = parse_and_match_lines(q, catalog.get("items", []))
+        cands = matches[0]["candidates"] if matches else search_brands(q, catalog.get("items", []), limit=6)
+        if not cands:
+            tg.send_message(chat_id, f"Koi match nahi mila for `{q}`.")
+            return
+        lines = [f"🔍 *Results for `{q}`:*"]
+        for i, c in enumerate(cands[:6], start=1):
+            lines.append(f"{i}. *{c['display_name']}* (`{c['pack_label']}`) → *₹{c['mrp']:.2f}*")
+        reply = "\n".join(lines)
+        _record_turn(sess, user_label, f"Search {q}")
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, reply)
+        return
+
+    if intent == "confirm_pdf":
+        if not _next_missing_field(draft) and not draft.get("pending_matches"):
+            _execute_pdf_and_sheet(chat_id, user_id, user, draft)
+        else:
+            _prompt_next_missing_or_confirm(chat_id, user_id, sess, "Pehle baki details poori karein:")
+        return
+
+    # Merge quotation_update / clarify deltas into active draft
+    updates_summary: list[str] = []
+    if data.get("doc_title") in {"QUOTATION", "INVOICE"}:
+        draft["doc_title"] = data["doc_title"]
+        updates_summary.append(f"Type: {data['doc_title']}")
+    for fld, lbl in [
+        ("billed_to", "Client"),
+        ("event_name", "Event"),
+        ("event_venue", "Venue"),
+        ("event_date", "Date"),
+    ]:
+        val = data.get(fld)
+        if isinstance(val, str) and val.strip():
+            draft[fld] = val.strip()
+            updates_summary.append(f"{lbl}: {val.strip()}")
+
+    for ch_k, ch_lbl in [
+        ("discount", "Discount"),
+        ("transportation", "Transport"),
+        ("marketing_cost", "Marketing"),
+    ]:
+        val = data.get(ch_k)
+        if val is not None:
+            draft[ch_k] = max(0.0, float(val))
+            updates_summary.append(f"{ch_lbl}: ₹{draft[ch_k]:,.0f}")
+
+    # Remove items requested
+    for rem_q in data.get("items_remove") or []:
+        rq_norm = normalize_text(str(rem_q))
+        if not rq_norm:
+            continue
+        before = len(draft["items"])
+        draft["items"] = [it for it in draft["items"] if rq_norm not in normalize_text(it["display_name"])]
+        if len(draft["items"]) < before:
+            updates_summary.append(f"Removed: {rem_q}")
+
+    # Add items via deterministic RSBCL matcher (0 AI tokens for catalog!)
+    catalog = get_pricelist()
+    cat_items = catalog.get("items", [])
+    ambiguous: list[dict[str, Any]] = list(draft.get("pending_matches") or [])
+    for item_req in data.get("items_add") or []:
+        q = str(item_req.get("query") or "").strip()
+        if not q:
+            continue
+        pack_ml = item_req.get("pack_ml")
+        qty = max(1, int(item_req.get("quantity") or 1))
+        cands = search_brands(q, cat_items, pack_ml=pack_ml, limit=6)
+        raw_desc = f"{q} {f'{pack_ml}ml' if pack_ml else ''} x{qty}".strip()
+
+        if not cands:
+            ambiguous.append({
+                "raw_line": raw_desc, "query": q, "pack_ml": pack_ml,
+                "quantity": qty, "status": "not_found", "selected": None, "candidates": [],
+            })
+            continue
+
+        top = cands[0]
+        second = cands[1] if len(cands) > 1 else None
+        pack_ok = (pack_ml is None) or (int(top["pack_size"]) == int(pack_ml))
+        clear_margin = (second is None) or (top["_score"] - second["_score"] >= 0.08)
+        exact_name = normalize_text(top["display_name"]) == normalize_text(q)
+
+        if pack_ok and (exact_name or (top["_score"] >= 0.85 and clear_margin)):
+            sel = dict(top)
+            sel["quantity"] = qty
+            draft["items"].append(sel)
+            updates_summary.append(f"+ {sel['display_name']} ({sel['pack_label']}) x{qty}")
+        else:
+            ambiguous.append({
+                "raw_line": raw_desc, "query": q, "pack_ml": pack_ml,
+                "quantity": qty, "status": "ambiguous", "selected": None, "candidates": cands,
+            })
+
+    draft["pending_matches"] = ambiguous
+    save_user_session(user_id, sess)
+
+    if ambiguous:
+        _record_turn(sess, user_label, "Pick variant")
+        save_user_session(user_id, sess)
+        _process_next_ambiguous_or_confirm(chat_id, user_id, sess)
+        return
+
+    if intent == "clarify" and data.get("reply") and not updates_summary:
+        reply = str(data["reply"])
+        _record_turn(sess, user_label, reply)
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, reply)
+        return
+
+    prefix = f"✅ *Updated:* {', '.join(updates_summary[:5])}" if updates_summary else ""
+    _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix=prefix)
+
+
+def _handle_voice(msg: dict[str, Any]) -> None:
+    user = msg.get("from") or {}
+    user_id = user.get("id")
+    chat_id = (msg.get("chat") or {}).get("id")
+    if not chat_id:
+        return
+    if not is_authorized(user_id):
+        tg.send_message(chat_id, "Access Denied: Yeh private bot sirf authorized owner/staff ke liye hai.")
+        return
+
+    voice = msg.get("voice") or msg.get("audio") or {}
+    file_id = voice.get("file_id")
+    duration = int(voice.get("duration") or 0)
+    file_size = int(voice.get("file_size") or 0)
+    mime_type = voice.get("mime_type") or "audio/ogg"
+
+    if duration > MAX_VOICE_SECONDS or file_size > MAX_VOICE_BYTES:
+        tg.send_message(
+            chat_id,
+            f"⚠️ Voice note max `{MAX_VOICE_SECONDS} sec` (2 MB) tak bhejein. Chhota voice note ya text bhejein.",
+        )
+        return
+
+    if not file_id:
+        return
+
+    sess = get_user_session(user_id)
+    if "draft" not in sess:
+        sess = {"state": None, "draft": _new_draft(), "history": []}
+
+    try:
+        audio_bytes, _ = tg.download_file_bytes(file_id)
+        if len(audio_bytes) > MAX_VOICE_BYTES:
+            tg.send_message(chat_id, "⚠️ Audio file 2 MB se bada hai. Chhota voice note bhejein.")
+            return
+    except Exception as exc:
+        tg.send_message(chat_id, f"⚠️ Voice download failed: `{exc}`")
+        return
+
+    ai_res = route_ai_extract(
+        draft=sess.get("draft"),
+        history=sess.get("history"),
+        audio_bytes=audio_bytes,
+        mime_type=mime_type,
+    )
+    transcript = ai_res.get("transcript") or "(voice)"
+    _apply_ai_result(chat_id, user_id, user, sess, ai_res, transcript)
+
+
 def _handle_message(msg: dict[str, Any]) -> None:
+    if msg.get("voice") or msg.get("audio"):
+        _handle_voice(msg)
+        return
+
     user = msg.get("from") or {}
     user_id = user.get("id")
     chat_id = (msg.get("chat") or {}).get("id")
@@ -258,10 +582,11 @@ def _handle_message(msg: dict[str, Any]) -> None:
             f"Loaded Catalog: `{catalog.get('total_items', 0)}` approved brands\n"
             f"Last Govt Sync: `{catalog.get('updated_at', 'N/A')}`\n"
             f"Google Sheet: {sheet_url}\n\n"
+            "*Voice / Text:* Seedha Hindi ya English mein *Voice Note* bhej kar quotation banayein!\n\n"
             "*Commands:*\n"
-            "• `/new` — Naya Quotation / Invoice banayein\n"
+            "• `/new` — Step-by-step Quotation / Invoice banayein\n"
             "• `/search <brand>` — Latest RSBCL MRP check karein\n"
-            "• `/sheet` — Google Sheet link dekhein / create karein\n"
+            "• `/sheet` — Google Sheet link dekhein\n"
             "• `/exportexcel` — Latest synced Excel download karein\n"
             "• `/syncprices` — Rajasthan IEMS se live prices sync karein\n"
             "• `/status` — System status dekhein\n"
@@ -365,7 +690,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
         return
 
     if cmd == "/new":
-        sess = {"state": "ASK_BILLED_TO", "draft": _new_draft()}
+        sess = {"state": "ASK_BILLED_TO", "draft": _new_draft(), "history": []}
         save_user_session(user_id, sess)
         tg.send_message(
             chat_id,
@@ -375,53 +700,54 @@ def _handle_message(msg: dict[str, Any]) -> None:
         )
         return
 
-    # Non-command text -> drive wizard state
+    # Non-command text -> Tier-0 wizard if inside step-by-step flow, else Tier-1 AI router
     sess = get_user_session(user_id)
     state = sess.get("state")
-    if not state:
-        tg.send_message(chat_id, "Naya quotation banane ke liye `/new` likhein ya price check karne ke liye `/search <brand>`.")
+    if not state or state == "CONFIRM":
+        if is_obvious_off_topic(text):
+            tg.send_message(chat_id, "Sirf Swaroop Singh Bhati liquor quotation, RSBCL MRP, ya PDF/Sheet ke liye message karein.")
+            return
+        if "draft" not in sess:
+            sess = {"state": state, "draft": _new_draft(), "history": []}
+        # If user is idle and no AI keys configured, give crisp /new prompt
+        if not (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
+            if not state:
+                tg.send_message(chat_id, "Naya quotation banane ke liye `/new` likhein ya price check karne ke liye `/search <brand>`.")
+            else:
+                _send_confirmation(chat_id, sess["draft"])
+            return
+        ai_res = route_ai_extract(draft=sess.get("draft"), history=sess.get("history"), text=text)
+        _apply_ai_result(chat_id, user_id, user, sess, ai_res, text)
         return
 
     draft = sess.setdefault("draft", _new_draft())
 
     if state == "ASK_BILLED_TO":
         draft["billed_to"] = text
-        sess["state"] = "ASK_EVENT_NAME"
-        save_user_session(user_id, sess)
-        tg.send_message(chat_id, "Step 2/5: *Event Name* likhein (ya `-` likh kar skip karein):")
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess)
         return
 
     if state == "ASK_EVENT_NAME":
-        draft["event_name"] = "" if text == "-" else text
-        sess["state"] = "ASK_EVENT_VENUE"
-        save_user_session(user_id, sess)
-        tg.send_message(chat_id, "Step 3/5: *Event Venue* likhein (e.g., `JAIPUR`, ya `-` skip):")
+        if text == "-":
+            draft["event_name"] = ""
+            draft.setdefault("skipped_fields", []).append("event_name")
+        else:
+            draft["event_name"] = text
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess)
         return
 
     if state == "ASK_EVENT_VENUE":
-        draft["event_venue"] = "" if text == "-" else text
-        sess["state"] = "ASK_EVENT_DATE"
-        save_user_session(user_id, sess)
-        tg.send_message(
-            chat_id,
-            "Step 4/5: *Event Date* likhein (e.g., `18-Dec-2026`), ya Today button dabayein:",
-            reply_markup={"inline_keyboard": [[{"text": "📅 Today", "callback_data": "date:today"}]]},
-        )
+        if text == "-":
+            draft["event_venue"] = ""
+            draft.setdefault("skipped_fields", []).append("event_venue")
+        else:
+            draft["event_venue"] = text
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess)
         return
 
     if state == "ASK_EVENT_DATE":
         draft["event_date"] = text
-        sess["state"] = "ASK_ITEMS"
-        save_user_session(user_id, sess)
-        tg.send_message(
-            chat_id,
-            "Step 5/5: *Liquor Items* bhejein (har item ek line mein: `Brand PackSize Qty`):\n\n"
-            "_Example:_\n"
-            "`Budweiser Premium 330ml 960`\n"
-            "`Corona 330ml 1080`\n"
-            "`Hoegaarden 330ml 360`\n"
-            "`100 pipers 12 years 750ml 12`",
-        )
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess)
         return
 
     if state in {"ASK_ITEMS", "WAIT_ADD_ITEMS"}:
@@ -586,14 +912,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
 
     if data == "date:today":
         draft["event_date"] = datetime.now(IST).strftime("%d-%b-%Y")
-        sess["state"] = "ASK_ITEMS"
-        save_user_session(user_id, sess)
-        tg.send_message(
-            chat_id,
-            f"📅 Event Date set: `{draft['event_date']}`\n\n"
-            "Step 5/5: *Liquor Items* bhejein (`Brand PackSize Qty` per line):\n"
-            "_Example:_\n`Budweiser Premium 330ml 960`\n`Corona 330ml 1080`",
-        )
+        _prompt_next_missing_or_confirm(chat_id, user_id, sess, f"📅 Event Date set: `{draft['event_date']}`")
         return
 
     if data == "items:done":
@@ -772,51 +1091,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         return
 
     if data == "confirm:generate":
-        if not draft.get("items"):
-            tg.send_message(chat_id, "⚠️ Kam se kam 1 item add karein before generating PDF.")
-            return
-        tg.edit_message_text(chat_id, msg_id, "⏳ Design #3 PDF generate aur Google Sheet update ho rahi hai...", parse_mode="")
-
-        if not draft.get("doc_no"):
-            draft["doc_no"] = next_doc_no(str(draft.get("doc_title") or "QUOTATION"))
-
-        pdf_bytes = generate_pdf_bytes(draft)
-        safe_client = "".join(c if c.isalnum() or c in " -_" else "_" for c in str(draft.get("billed_to") or "Client")).strip()
-        filename = f"{draft['doc_no']}_{safe_client[:28]}.pdf"
-
-        totals = compute_totals(draft)
-        created_by = f"{user.get('first_name', '')} ({user_id})".strip()
-
-        sheet_status = ""
-        sheet_btn = None
-        try:
-            sres = log_order_to_sheet(draft, created_by=created_by)
-            if sres.get("ok") and sres.get("sheet_url"):
-                s_url = sres["sheet_url"]
-                tag = "🆕 Google Sheet auto-created & order logged!" if sres.get("created_now") else "📊 Google Sheet updated!"
-                sheet_status = f"\n{tag}\n{s_url}"
-                sheet_btn = {"inline_keyboard": [[{"text": "📊 Open Google Sheet", "url": s_url}]]}
-            elif sres.get("ok") and sres.get("local_path"):
-                sheet_status = "\n📊 Saved to local Sheet (local_orders_preview.xlsx — /sheet bhej kar download karein)"
-            elif not sres.get("skipped"):
-                sheet_status = f"\n⚠️ Sheet log error: {sres.get('error')}"
-        except Exception as exc:
-            sheet_status = f"\n⚠️ Sheet log failed: {exc}"
-
-        tg.send_document(
-            chat_id,
-            filename,
-            pdf_bytes,
-            caption=(
-                f"✅ {draft['doc_title']} Ready: {draft['doc_no']}\n"
-                f"Client: {draft['billed_to']}\n"
-                f"Total: {format_inr(totals['total'])}"
-                f"{sheet_status}"
-            ),
-            parse_mode="",
-            reply_markup=sheet_btn,
-        )
-        clear_user_session(user_id)
+        _execute_pdf_and_sheet(chat_id, user_id, user, draft, msg_id=msg_id)
         return
 
 

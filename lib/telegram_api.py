@@ -87,6 +87,21 @@ def answer_callback_query(
         return resp.json()
 
 
+def download_file_bytes(file_id: str) -> tuple[bytes, str]:
+    """Fetches Telegram file path via getFile and downloads raw file bytes."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
+    with _client(25.0) as c:
+        meta = c.get(_api_url("getFile"), params={"file_id": file_id})
+        meta.raise_for_status()
+        file_path = meta.json()["result"]["file_path"]
+        dl_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+        resp = c.get(dl_url)
+        resp.raise_for_status()
+        return resp.content, file_path
+
+
 def send_document(
     chat_id: int,
     filename: str,

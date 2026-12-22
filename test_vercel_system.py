@@ -21,11 +21,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import app as flask_app_mod
+import lib.ai_router as ai_mod
 import lib.webhook_handler as webhook_mod
 from lib.brand_matcher import parse_and_match_lines
 from lib.iems_sync import export_pricelist_excel_bytes, fetch_iems_items
 from lib.pdf_reportlab import compute_totals, format_inr, generate_pdf_bytes, number_to_words_inr
-from lib.storage import get_pricelist
+from lib.storage import clear_user_session, get_pricelist
 
 
 def run_tests():
@@ -169,7 +170,78 @@ def run_tests():
         assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN-")
         assert len(sheet_calls) == 1 and sheet_calls[0][0]["billed_to"] == "Anheuser Busch InBev India Limited"
         assert "Google Sheet auto-created" in sent_docs[0][3]
-    # 6. Verify Flask app.py routes for Vercel
+    # 6. Verify AI Router (Gemini Primary -> Groq Fallback, Guardrails, Context Continuity, Voice Limits)
+    clear_user_session(1001)
+    os.environ["GEMINI_API_KEY"] = "fake_gem"
+    os.environ["GROQ_API_KEY"] = "fake_groq"
+
+    # 6a. Tier-0 obvious off-topic check uses 0 AI calls
+    ai_calls = []
+    with patch.object(ai_mod, "_call_gemini", side_effect=lambda *a, **kw: ai_calls.append("gemini") or {}), \
+         patch.object(webhook_mod.tg, "send_message", fake_send_msg):
+        webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "text": "tell me a joke and today weather"}})
+        assert len(ai_calls) == 0, "Tier-0 off-topic guard should spend 0 AI tokens!"
+        assert "Sirf Swaroop Singh Bhati" in sent_msgs[-1][1]
+
+    # 6b. Voice > 90s rejected locally with 0 AI calls
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "download_file_bytes", side_effect=AssertionError("Should not download >90s")):
+        webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v1", "duration": 120, "file_size": 50000}}})
+        assert "max `90 sec`" in sent_msgs[-1][1]
+
+    # 6c. Voice Note 1 via Gemini (missing Event Venue) -> asks ONLY Venue -> Voice Note 2 via Groq Fallback (Gemini 429) remembers draft & shows Confirmation!
+    def fake_gemini(api_key, ctx_json, text=None, audio_bytes=None, mime_type="audio/ogg"):
+        # Verify catalog is NOT dumped in context (< 1000 chars)
+        assert len(ctx_json) < 1000, f"Context too bloated: {len(ctx_json)}"
+        return {
+            "intent": "quotation_update",
+            "doc_title": "QUOTATION",
+            "billed_to": "Mohan Ji",
+            "event_name": "New Year Party",
+            "event_venue": None,
+            "event_date": "01-Jan-2027",
+            "items_add": [{"query": "Budweiser Premium International Beer", "pack_ml": 330, "quantity": 960}],
+            "items_remove": [],
+            "discount": 5000,
+            "transportation": None,
+            "marketing_cost": None,
+            "search_query": None,
+            "reply": None,
+        }
+
+    def fake_gemini_429(*args, **kwargs):
+        raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")):
+        with patch.object(ai_mod, "_call_gemini", fake_gemini):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v2", "duration": 12, "file_size": 12000}}})
+            assert "Event Venue" in sent_msgs[-1][1], sent_msgs[-1][1]
+
+        # Now simulate Gemini 429 -> automatic Groq Whisper + OSS-20B fallback remembering previous draft!
+        with patch.object(ai_mod, "_call_gemini", fake_gemini_429), \
+             patch.object(ai_mod, "_transcribe_groq_whisper", return_value="Jaipur mein rakho aur Corona 330ml ke 100 add karo"), \
+             patch.object(ai_mod, "_call_groq_extract") as mock_groq:
+            def groq_side(api_key, ctx_json, transcript):
+                assert "Mohan Ji" in ctx_json, "Previous draft context missing!"
+                return {
+                    "intent": "quotation_update",
+                    "doc_title": None, "billed_to": None, "event_name": None,
+                    "event_venue": "Jaipur", "event_date": None,
+                    "items_add": [{"query": "Corona Extra Super Premium Beer", "pack_ml": 330, "quantity": 100}],
+                    "items_remove": [], "discount": None, "transportation": None, "marketing_cost": None,
+                    "search_query": None, "reply": None,
+                }
+            mock_groq.side_effect = groq_side
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v3", "duration": 8, "file_size": 9000}}})
+            assert "CONFIRMATION SUMMARY" in sent_msgs[-1][1]
+            assert "Mohan Ji" in sent_msgs[-1][1]
+            assert "Jaipur" in sent_msgs[-1][1]
+            assert "Budweiser Premium International Beer" in sent_msgs[-1][1]
+            assert "CORONA EXTRA SUPER PREMIUM BEER" in sent_msgs[-1][1]
+    print("[PASS] Voice Gemini->Groq fallback, token-optimized context continuity & guardrails verified!")
+
+    # 7. Verify Flask app.py routes for Vercel
     client = flask_app_mod.app.test_client()
     r1 = client.get("/")
     assert r1.status_code == 200 and r1.get_json()["ok"] is True
