@@ -982,7 +982,12 @@ def _format_extraction_preview(extracted: dict[str, Any], catalog_items: list[di
 
     for gi, grp in enumerate(extracted.get("groups") or [], start=1):
         lines.append("")
-        hdr_lbl = grp.get("billed_to") or grp.get("outlet_name") or f"Order #{gi}"
+        b_to = (grp.get("billed_to") or "").strip()
+        o_name = (grp.get("outlet_name") or "").strip()
+        if b_to and o_name and o_name.lower() not in b_to.lower():
+            hdr_lbl = f"{b_to} — {o_name}"
+        else:
+            hdr_lbl = b_to or o_name or f"Order #{gi}"
         lines.append(f"*[{gi}] Client / Outlet:* *{_md(hdr_lbl)}*")
         meta_bits = []
         if grp.get("event_name"):

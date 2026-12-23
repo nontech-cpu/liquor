@@ -109,8 +109,8 @@ def score_item(query: str, pack_ml: int | None, item: dict[str, Any]) -> float:
     if not d_tokens:
         return 0.0
 
-    if q_norm == disp_norm:
-        score = 1.0
+    if q_norm == disp_norm or (raw_norm and q_norm == raw_norm):
+        score = 1.20
     else:
         matched = 0.0
         for qt in q_tokens:
@@ -127,9 +127,9 @@ def score_item(query: str, pack_ml: int | None, item: dict[str, Any]) -> float:
         seq_ratio = difflib.SequenceMatcher(None, q_norm, disp_norm).ratio()
         substr_bonus = 0.15 if q_norm in disp_norm or q_norm in raw_norm else 0.0
         extra_penalty = max(0, len(d_tokens) - len(q_tokens)) * 0.015
-        score = (token_cov * 0.68) + (seq_ratio * 0.27) + substr_bonus - extra_penalty
+        score = min(0.99, (token_cov * 0.68) + (seq_ratio * 0.27) + substr_bonus - extra_penalty)
 
-    if score < 0.45 or (q_norm != disp_norm and matched <= 0.0):
+    if score < 0.45 or (q_norm != disp_norm and q_norm != raw_norm and matched <= 0.0):
         return 0.0
 
     if pack_ml is not None:

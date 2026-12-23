@@ -242,6 +242,8 @@ def run_tests():
     assert search_brands("Sprite", catalog["items"], pack_ml=750, limit=6) == []
     lions_hits = search_brands("Lions Pride", catalog["items"], pack_ml=750, limit=6)
     assert lions_hits and "LIONS PRIDE" in lions_hits[0]["display_name"]
+    abs_hits = search_brands("Absolut Vodka", catalog["items"], pack_ml=750, limit=6)
+    assert abs_hits and abs_hits[0]["display_name"] == "ABSOLUT VODKA" and abs_hits[0]["mrp"] == 2010.0, abs_hits[:3]
 
     from lib.storage import save_user_session, get_user_session
     clear_user_session(1001)
