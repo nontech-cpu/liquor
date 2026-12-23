@@ -1195,7 +1195,7 @@ class DraftToolSession:
             target_doc_title="INVOICE",
             preserve_prices=not use_latest_mrp,
         )
-        inv_draft["doc_no"] = make_invoice_no()
+        inv_draft["doc_no"] = make_invoice_no(source_qtn_no=inv_draft["source_qtn_no"])
         self.sess["batch_queue"] = [inv_draft]
         self.sess["active_idx"] = 0
         self.sess["draft"] = inv_draft

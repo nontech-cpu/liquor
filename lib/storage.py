@@ -97,47 +97,51 @@ def set_str(key: str, value: str) -> None:
     _redis_cmd("SET", key, value)
 
 
-def _clean_company_slug(billed_to: str, max_len: int = 32) -> str:
-    raw = (billed_to or "").strip()
-    slug = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_")
-    if not slug:
-        slug = "Client"
-    return slug[:max_len].strip("_") or "Client"
+def _clean_company_display(billed_to: str, max_len: int = 28) -> str:
+    raw = " ".join((billed_to or "").strip().split())
+    clean = re.sub(r'[<>:"/\\|?*]+', " ", raw)
+    clean = re.sub(r"\s+", " ", clean).strip(" .-_")
+    if not clean:
+        return "Client"
+    return clean[:max_len].strip(" .-_") or "Client"
 
 
-def make_quotation_no(billed_to: str) -> str:
-    """
-    Formats Quotation No as `QTN.<Company_Name>`.
-    If the same company already has a distinct quotation in Redis, appends `-2`, `-3`, ...
-    so older and newer (e.g. 7-day later) quotations remain distinct in records.
-    """
-    slug = _clean_company_slug(billed_to)
-    base = f"QTN.{slug}"
-    existing = get_json("rsbcl:recent_orders")
-    orders: list[dict[str, Any]] = list(existing) if isinstance(existing, list) else []
-    taken = {
-        str(o.get("doc_no") or "").split("-R")[0].lower()
-        for o in orders
-        if str(o.get("doc_title") or "").upper() == "QUOTATION"
-    }
-    if base.lower() not in taken:
-        return base
-    n = 2
-    while f"{base}-{n}".lower() in taken:
-        n += 1
-    return f"{base}-{n}"
-
-
-def make_invoice_no(now: datetime | None = None) -> str:
-    """Formats Invoice No as `INV_<UNIQ_ID>_YY/MM/DD` (e.g. `INV_001_26/12/23`)."""
-    key = "rsbcl:counter:INV_UNIQ"
+def _next_uniq_doc_seq() -> str:
+    """Atomically allocates the next unique per-quotation numeric ID (001, 002, ...)."""
+    key = "rsbcl:counter:DOC_UNIQ"
     if not _upstash_configured():
         nxt = int(_MEM_STORE.get(key, 0)) + 1
         _MEM_STORE[key] = nxt
     else:
         nxt = int(_redis_cmd("INCR", key))
+    return f"{nxt:03d}"
+
+
+def extract_doc_uniq_id(doc_no: str | None) -> str | None:
+    """Extracts unique ID (e.g. '001') from `QTN.001 - 26/12/23 - Company` or `INV_001_26/12/23`."""
+    m = re.match(r"^(?:QTN|INV)[._-](\d+)\b", str(doc_no or "").strip(), re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def make_quotation_no(billed_to: str, now: datetime | None = None) -> str:
+    """
+    Formats Quotation No as `QTN.<UNIQ_ID> - YY/MM/DD - <Company Name>`,
+    e.g. `QTN.001 - 26/12/23 - Taj Rambagh`. Each company/client gets a distinct unique ID.
+    """
+    uniq_id = _next_uniq_doc_seq()
     dt = now or datetime.now(IST)
-    return f"INV_{nxt:03d}_{dt.strftime('%y/%m/%d')}"
+    co = _clean_company_display(billed_to)
+    return f"QTN.{uniq_id} - {dt.strftime('%y/%m/%d')} - {co}"
+
+
+def make_invoice_no(now: datetime | None = None, source_qtn_no: str | None = None) -> str:
+    """
+    Formats Invoice No as `INV_<UNIQ_ID>_YY/MM/DD` (e.g. `INV_001_26/12/23`).
+    Reuses the exact `<UNIQ_ID>` from `source_qtn_no` so QTN & INV share the same unique number per client.
+    """
+    uniq_id = extract_doc_uniq_id(source_qtn_no) or _next_uniq_doc_seq()
+    dt = now or datetime.now(IST)
+    return f"INV_{uniq_id}_{dt.strftime('%y/%m/%d')}"
 
 
 def safe_pdf_filename(doc_no: str, billed_to: str = "") -> str:
@@ -149,10 +153,10 @@ def safe_pdf_filename(doc_no: str, billed_to: str = "") -> str:
     return f"{clean_doc}_{safe_client}.pdf" if safe_client else f"{clean_doc}.pdf"
 
 
-def next_doc_no(doc_title: str = "QUOTATION", billed_to: str = "") -> str:
+def next_doc_no(doc_title: str = "QUOTATION", billed_to: str = "", source_qtn_no: str | None = None) -> str:
     if str(doc_title).upper() == "QUOTATION":
         return make_quotation_no(billed_to)
-    return make_invoice_no()
+    return make_invoice_no(source_qtn_no=source_qtn_no)
 
 
 def get_pricelist() -> dict[str, Any]:

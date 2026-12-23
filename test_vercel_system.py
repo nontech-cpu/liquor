@@ -651,27 +651,32 @@ def run_tests():
         with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("generate_pdf_and_update_sheet", {"scope": "all"}), {"ok": True, "provider": "gemini", "tools": ["generate_pdf_and_update_sheet"], "reply": ""})[-1]):
             webhook_mod.process_telegram_update(msg_u("teeno quotation PDF generate karo"))
             assert len(sent_docs) == 3
-            assert sent_docs[0][1].startswith("QTN.2_Brothers")
-            assert sent_docs[1][1].startswith("QTN.VIP_Lounge")
-            assert sent_docs[2][1].startswith("QTN.Pool_Bar")
+            assert sent_docs[0][1].startswith("QTN.") and "2 Brothers" in sent_docs[0][1], sent_docs[0][1]
+            assert sent_docs[1][1].startswith("QTN.") and "VIP Lounge" in sent_docs[1][1], sent_docs[1][1]
+            assert sent_docs[2][1].startswith("QTN.") and "Pool Bar" in sent_docs[2][1], sent_docs[2][1]
+            # Verify each outlet got a distinct QTN unique ID
+            from lib.storage import extract_doc_uniq_id
+            uids = {extract_doc_uniq_id(d[1]) for d in sent_docs}
+            assert len(uids) == 3 and None not in uids, uids
             assert len(batch_sheet_calls) == 1 and len(batch_sheet_calls[0][0]) == 3
     print("[PASS] Multi-outlet 3-bar batch quotations, targeted edit & single-call batch PDF+Sheet verified!")
 
-    # 10. Strict Quotation-First, QTN.<Company> / INV_UNIQ_ID_YY/MM/DD Formats & 7-Day Invoice Conversion
+    # 10. Strict Quotation-First, QTN.<UNIQ_ID> - YY/MM/DD - Company <-> INV_<UNIQ_ID>_YY/MM/DD & 7-Day Invoice Conversion
     _clr(1001)
     # 10a. Fresh unquoted client CANNOT directly switch to INVOICE
     ts_qf = webhook_mod.DraftToolSession({"state": "CONFIRM", "draft": {**webhook_mod.new_empty_draft(), "billed_to": "BrandNewClient", "items": [{**lions_hits[0], "quantity": 5}]}}, catalog["items"])
     res_q1 = ts_qf.execute("update_quotation_info", {"doc_title": "INVOICE"})
     assert res_q1["ok"] is False and res_q1["quotation_first_enforced"] is True
 
-    # 10b. Save Day-1 Quotation for "Fairmont Jaipur", add 40 intervening orders (past old 30 cap!),
-    #      plus simulate 7-day later RSBCL price change -> convert "Fairmont Jaipur" to INVOICE!
+    # 10b. Save Day-1 Quotation for "Fairmont Jaipur" with unique ID 077, add 40 intervening orders (past old 30 cap!),
+    #      plus simulate 7-day later RSBCL price change -> convert "Fairmont Jaipur" -> INV_077_YY/MM/DD (same ID!)
     from lib.storage import save_recent_order as _save_ord, get_json as _get_json
     day1_item = {**lions_hits[0], "quantity": 10}
     orig_mrp = float(day1_item["mrp"])
+    qtn_fairmont = "QTN.077 - 26/12/16 - Fairmont Jaipur"
     _save_ord({
         "doc_title": "QUOTATION",
-        "doc_no": "QTN.Fairmont_Jaipur",
+        "doc_no": qtn_fairmont,
         "billed_to": "Fairmont Jaipur",
         "event_name": "Gala Night",
         "event_venue": "Jaipur",
@@ -683,7 +688,7 @@ def run_tests():
     for filler_i in range(40):
         _save_ord({
             "doc_title": "QUOTATION",
-            "doc_no": f"QTN.Other_Client_{filler_i}",
+            "doc_no": f"QTN.{200 + filler_i} - 26/12/19 - Other Client {filler_i}",
             "billed_to": f"Other Client {filler_i}",
             "event_date": "19-Dec-2026",
             "items": [{**lions_hits[0], "quantity": 2}],
@@ -714,8 +719,8 @@ def run_tests():
             inv_d = s_inv["draft"]
             today_yy = datetime.now(IST).strftime("%y/%m/%d")
             assert inv_d["doc_title"] == "INVOICE"
-            assert inv_d["source_qtn_no"] == "QTN.Fairmont_Jaipur"
-            assert inv_d["doc_no"].startswith("INV_") and inv_d["doc_no"].endswith(today_yy), inv_d["doc_no"]
+            assert inv_d["source_qtn_no"] == qtn_fairmont
+            assert inv_d["doc_no"] == f"INV_077_{today_yy}", inv_d["doc_no"]
             assert inv_d["items"][0]["mrp"] == orig_mrp, "Agreed 7-day-old QTN rate must be preserved by default!"
             assert len(inv_d["mrp_diffs"]) == 1, "MRP diff warning missing!"
             assert "RSBCL MRP quotation ke baad badla hai" in sent_msgs[-1][1]
@@ -725,12 +730,12 @@ def run_tests():
             "callback_query": {"id": "cb_inv_gen", "from": {"id": 1001}, "message": {"chat": {"id": 1001}, "message_id": 201}, "data": "confirm:generate"}
         })
         assert len(sent_docs) == 1
-        assert sent_docs[0][1].startswith("INV_") and sent_docs[0][1].endswith("_Fairmont_Jaipur.pdf"), sent_docs[0][1]
-        assert sheet_calls[0][0]["source_qtn_no"] == "QTN.Fairmont_Jaipur"
+        assert sent_docs[0][1].startswith("INV_077_") and sent_docs[0][1].endswith("_Fairmont_Jaipur.pdf"), sent_docs[0][1]
+        assert sheet_calls[0][0]["source_qtn_no"] == qtn_fairmont
         recent_all = _get_json("rsbcl:recent_orders") or []
-        qtn_row = [r for r in recent_all if r.get("doc_no") == "QTN.Fairmont_Jaipur"][0]
+        qtn_row = [r for r in recent_all if r.get("doc_no") == qtn_fairmont][0]
         assert qtn_row["status"] == "INVOICED"
-    print("[PASS] Strict Quotation-First, QTN.<Company>, INV_<ID>_YY/MM/DD & 7-day Invoice Conversion verified!")
+    print("[PASS] Strict Quotation-First, matching per-company QTN/INV IDs & 7-day Invoice Conversion verified!")
 
 
 if __name__ == "__main__":

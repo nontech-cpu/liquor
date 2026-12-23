@@ -568,7 +568,7 @@ def _assign_doc_no_for_issue(draft: dict[str, Any], taken_in_batch: set[str] | N
     doc_title = str(draft.get("doc_title") or "QUOTATION").upper()
     if doc_title == "INVOICE":
         if not str(draft.get("doc_no") or "").upper().startswith("INV_"):
-            draft["doc_no"] = make_invoice_no()
+            draft["doc_no"] = make_invoice_no(source_qtn_no=str(draft.get("source_qtn_no") or ""))
         elif draft.pop("_is_revision", False):
             draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
         return draft["doc_no"]
@@ -576,15 +576,7 @@ def _assign_doc_no_for_issue(draft: dict[str, Any], taken_in_batch: set[str] | N
     if draft.pop("_is_revision", False) and draft.get("doc_no"):
         draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
     elif not draft.get("doc_no"):
-        cand = make_quotation_no(str(draft.get("billed_to") or "Client"))
-        if taken_in_batch is not None:
-            base = cand
-            n = 2
-            while cand.lower() in taken_in_batch:
-                cand = f"{base}-{n}"
-                n += 1
-            taken_in_batch.add(cand.lower())
-        draft["doc_no"] = cand
+        draft["doc_no"] = make_quotation_no(str(draft.get("billed_to") or "Client"))
     return draft["doc_no"]
 
 
@@ -1725,7 +1717,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
             catalog = get_pricelist()
             tool_sess = DraftToolSession(sess, catalog.get("items", []))
             inv_draft = tool_sess._hydrate_saved_record_to_draft(chosen, target_doc_title="INVOICE", preserve_prices=True)
-            inv_draft["doc_no"] = make_invoice_no()
+            inv_draft["doc_no"] = make_invoice_no(source_qtn_no=inv_draft["source_qtn_no"])
             sess["batch_queue"] = [inv_draft]
             sess["active_idx"] = 0
             sess["draft"] = inv_draft
@@ -1742,7 +1734,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         if str(draft.get("doc_title") or "QUOTATION").upper() == "QUOTATION" and (draft.get("doc_no") or draft.get("source_qtn_no")):
             draft["source_qtn_no"] = draft.get("source_qtn_no") or draft.get("doc_no")
             draft["doc_title"] = "INVOICE"
-            draft["doc_no"] = make_invoice_no()
+            draft["doc_no"] = make_invoice_no(source_qtn_no=draft["source_qtn_no"])
             draft.pop("_is_revision", None)
             catalog = get_pricelist()
             draft["mrp_diffs"] = compute_mrp_diffs(draft.get("items") or [], catalog.get("items", []))
@@ -2003,7 +1995,7 @@ def _handle_callback(cb: dict[str, Any]) -> None:
                 tg.send_message(chat_id, "⚠️ Pehle Quotation generate karein, uske baad Invoice mein convert hoga.")
                 return
             draft["source_qtn_no"] = draft.get("source_qtn_no") or draft.get("doc_no")
-            draft["doc_no"] = make_invoice_no()
+            draft["doc_no"] = make_invoice_no(source_qtn_no=draft["source_qtn_no"])
             draft.pop("_is_revision", None)
         elif new_t == "QUOTATION" and draft.get("source_qtn_no"):
             draft["doc_no"] = draft["source_qtn_no"]
