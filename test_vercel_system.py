@@ -167,7 +167,7 @@ def run_tests():
                 "data": "confirm:generate",
             }
         })
-        assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN.")
+        assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN-")
         assert len(sheet_calls) == 1 and sheet_calls[0][0]["billed_to"] == "Anheuser Busch InBev India Limited"
         assert "Google Sheet auto-created" in sent_docs[0][3]
     # 6. Verify Tool-Calling AI Agent (Gemini STT + Function Calling -> Groq Fallback, Noise Gate & Revisions)
@@ -651,17 +651,26 @@ def run_tests():
         with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("generate_pdf_and_update_sheet", {"scope": "all"}), {"ok": True, "provider": "gemini", "tools": ["generate_pdf_and_update_sheet"], "reply": ""})[-1]):
             webhook_mod.process_telegram_update(msg_u("teeno quotation PDF generate karo"))
             assert len(sent_docs) == 3
-            assert sent_docs[0][1].startswith("QTN.") and "2 Brothers" in sent_docs[0][1], sent_docs[0][1]
-            assert sent_docs[1][1].startswith("QTN.") and "VIP Lounge" in sent_docs[1][1], sent_docs[1][1]
-            assert sent_docs[2][1].startswith("QTN.") and "Pool Bar" in sent_docs[2][1], sent_docs[2][1]
-            # Verify each outlet got a distinct QTN unique ID
-            from lib.storage import extract_doc_uniq_id
-            uids = {extract_doc_uniq_id(d[1]) for d in sent_docs}
-            assert len(uids) == 3 and None not in uids, uids
+            assert sent_docs[0][1].startswith("QTN-") and "2_Brothers" in sent_docs[0][1], sent_docs[0][1]
+            assert sent_docs[1][1].startswith("QTN-") and "VIP_Lounge" in sent_docs[1][1], sent_docs[1][1]
+            assert sent_docs[2][1].startswith("QTN-") and "Pool_Bar" in sent_docs[2][1], sent_docs[2][1]
+            # Verify each outlet got a distinct QTN unique ID within the Financial Year
+            uids = {d[1].split("_")[0].split("-")[-1] for d in sent_docs}
+            assert len(uids) == 3 and all(u.isdigit() for u in uids), uids
             assert len(batch_sheet_calls) == 1 and len(batch_sheet_calls[0][0]) == 3
     print("[PASS] Multi-outlet 3-bar batch quotations, targeted edit & single-call batch PDF+Sheet verified!")
 
-    # 10. Strict Quotation-First, QTN.<UNIQ_ID> - YY/MM/DD - Company <-> INV_<UNIQ_ID>_YY/MM/DD & 7-Day Invoice Conversion
+    # 10. Strict Quotation-First, QTN/<FY>/<MM>/<UNIQ_ID> <-> INV/<FY>/<MM>/<UNIQ_ID> & Auto FY Rollover
+    from lib.storage import get_financial_year, make_quotation_no, make_invoice_no, extract_doc_uniq_id
+    assert get_financial_year(datetime(2026, 12, 23, tzinfo=IST)) == "26-27"
+    assert get_financial_year(datetime(2027, 3, 31, tzinfo=IST)) == "26-27"
+    assert get_financial_year(datetime(2027, 4, 1, tzinfo=IST)) == "27-28"
+    q_apr = make_quotation_no("April Hotel", now=datetime(2027, 4, 1, tzinfo=IST))
+    assert q_apr == "QTN/27-28/04/001", q_apr
+    inv_apr = make_invoice_no(now=datetime(2027, 4, 5, tzinfo=IST), source_qtn_no=q_apr)
+    assert inv_apr == "INV/27-28/04/001", inv_apr
+    assert extract_doc_uniq_id("QTN.077 - 16/12/26 - Legacy") == "077"
+
     _clr(1001)
     # 10a. Fresh unquoted client CANNOT directly switch to INVOICE
     ts_qf = webhook_mod.DraftToolSession({"state": "CONFIRM", "draft": {**webhook_mod.new_empty_draft(), "billed_to": "BrandNewClient", "items": [{**lions_hits[0], "quantity": 5}]}}, catalog["items"])
@@ -669,11 +678,11 @@ def run_tests():
     assert res_q1["ok"] is False and res_q1["quotation_first_enforced"] is True
 
     # 10b. Save Day-1 Quotation for "Fairmont Jaipur" with unique ID 077, add 40 intervening orders (past old 30 cap!),
-    #      plus simulate 7-day later RSBCL price change -> convert "Fairmont Jaipur" -> INV_077_YY/MM/DD (same ID!)
+    #      plus simulate 7-day later RSBCL price change -> convert "Fairmont Jaipur" -> INV/<FY>/<MM>/077 (same ID!)
     from lib.storage import save_recent_order as _save_ord, get_json as _get_json
     day1_item = {**lions_hits[0], "quantity": 10}
     orig_mrp = float(day1_item["mrp"])
-    qtn_fairmont = "QTN.077 - 16/12/26 - Fairmont Jaipur"
+    qtn_fairmont = "QTN/26-27/12/077"
     _save_ord({
         "doc_title": "QUOTATION",
         "doc_no": qtn_fairmont,
@@ -688,7 +697,7 @@ def run_tests():
     for filler_i in range(40):
         _save_ord({
             "doc_title": "QUOTATION",
-            "doc_no": f"QTN.{200 + filler_i} - 26/12/19 - Other Client {filler_i}",
+            "doc_no": f"QTN/26-27/12/{200 + filler_i}",
             "billed_to": f"Other Client {filler_i}",
             "event_date": "19-Dec-2026",
             "items": [{**lions_hits[0], "quantity": 2}],
@@ -717,10 +726,11 @@ def run_tests():
             webhook_mod.process_telegram_update(msg_u("Fairmont Jaipur ka invoice banao"))
             s_inv = get_user_session(1001)
             inv_d = s_inv["draft"]
-            today_yy = datetime.now(IST).strftime("%d/%m/%y")
+            now_dt = datetime.now(IST)
+            expected_fy_mm = f"{get_financial_year(now_dt)}/{now_dt.strftime('%m')}"
             assert inv_d["doc_title"] == "INVOICE"
             assert inv_d["source_qtn_no"] == qtn_fairmont
-            assert inv_d["doc_no"] == f"INV_077_{today_yy}", inv_d["doc_no"]
+            assert inv_d["doc_no"] == f"INV/{expected_fy_mm}/077", inv_d["doc_no"]
             assert inv_d["items"][0]["mrp"] == orig_mrp, "Agreed 7-day-old QTN rate must be preserved by default!"
             assert len(inv_d["mrp_diffs"]) == 1, "MRP diff warning missing!"
             assert "RSBCL MRP quotation ke baad badla hai" in sent_msgs[-1][1]
@@ -730,12 +740,13 @@ def run_tests():
             "callback_query": {"id": "cb_inv_gen", "from": {"id": 1001}, "message": {"chat": {"id": 1001}, "message_id": 201}, "data": "confirm:generate"}
         })
         assert len(sent_docs) == 1
-        assert sent_docs[0][1].startswith("INV_077_") and sent_docs[0][1].endswith("_Fairmont_Jaipur.pdf"), sent_docs[0][1]
+        safe_fy_mm = expected_fy_mm.replace("/", "-")
+        assert sent_docs[0][1] == f"INV-{safe_fy_mm}-077_Fairmont_Jaipur.pdf", sent_docs[0][1]
         assert sheet_calls[0][0]["source_qtn_no"] == qtn_fairmont
         recent_all = _get_json("rsbcl:recent_orders") or []
         qtn_row = [r for r in recent_all if r.get("doc_no") == qtn_fairmont][0]
         assert qtn_row["status"] == "INVOICED"
-    print("[PASS] Strict Quotation-First, matching per-company QTN/INV IDs & 7-day Invoice Conversion verified!")
+    print("[PASS] Strict Quotation-First, FY QTN/INV auto-rollover, matching per-company IDs & 7-day Invoice Conversion verified!")
 
 
 if __name__ == "__main__":

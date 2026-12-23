@@ -567,14 +567,17 @@ def _apply_charges_text(draft: dict[str, Any], text: str) -> None:
 def _assign_doc_no_for_issue(draft: dict[str, Any], taken_in_batch: set[str] | None = None) -> str:
     doc_title = str(draft.get("doc_title") or "QUOTATION").upper()
     if doc_title == "INVOICE":
-        if not str(draft.get("doc_no") or "").upper().startswith("INV_"):
+        cur_inv = str(draft.get("doc_no") or "")
+        has_new_inv_fmt = bool(re.match(r"^INV/\d{2}-\d{2}/\d{2}/\d+", cur_inv, re.IGNORECASE))
+        if not cur_inv or not has_new_inv_fmt:
+            draft.pop("_is_revision", None)
             draft["doc_no"] = make_invoice_no(source_qtn_no=str(draft.get("source_qtn_no") or ""))
         elif draft.pop("_is_revision", False):
-            draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
+            draft["doc_no"] = _next_revision_doc_no(cur_inv)
         return draft["doc_no"]
 
     cur_qtn = str(draft.get("doc_no") or "")
-    has_new_qtn_fmt = bool(re.match(r"^QTN\.\d+\s*-\s*\d{2}/\d{2}/\d{2}\s*-", cur_qtn)) and (" - 26/12/" not in cur_qtn)
+    has_new_qtn_fmt = bool(re.match(r"^QTN/\d{2}-\d{2}/\d{2}/\d+", cur_qtn, re.IGNORECASE))
     if not cur_qtn or not has_new_qtn_fmt:
         draft.pop("_is_revision", None)
         draft["doc_no"] = make_quotation_no(str(draft.get("billed_to") or "Client"))

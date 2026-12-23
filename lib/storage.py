@@ -97,18 +97,17 @@ def set_str(key: str, value: str) -> None:
     _redis_cmd("SET", key, value)
 
 
-def _clean_company_display(billed_to: str, max_len: int = 28) -> str:
-    raw = " ".join((billed_to or "").strip().split())
-    clean = re.sub(r'[<>:"/\\|?*]+', " ", raw)
-    clean = re.sub(r"\s+", " ", clean).strip(" .-_")
-    if not clean:
-        return "Client"
-    return clean[:max_len].strip(" .-_") or "Client"
+def get_financial_year(now: datetime | None = None) -> str:
+    """Indian Financial Year (Apr 1 – Mar 31), e.g. Dec 2026 -> '26-27', Jan 2027 -> '26-27', Apr 2027 -> '27-28'."""
+    dt = now or datetime.now(IST)
+    start_yr = dt.year if dt.month >= 4 else (dt.year - 1)
+    return f"{start_yr % 100:02d}-{(start_yr + 1) % 100:02d}"
 
 
-def _next_uniq_doc_seq() -> str:
-    """Atomically allocates the next unique per-quotation numeric ID (001, 002, ...)."""
-    key = "rsbcl:counter:DOC_UNIQ"
+def _next_uniq_doc_seq(fy: str | None = None) -> str:
+    """Atomically allocates the next unique numeric ID (001, 002, ...) scoped per Financial Year."""
+    fy_key = fy or get_financial_year()
+    key = f"rsbcl:counter:DOC_UNIQ:{fy_key}"
     if not _upstash_configured():
         nxt = int(_MEM_STORE.get(key, 0)) + 1
         _MEM_STORE[key] = nxt
@@ -118,37 +117,44 @@ def _next_uniq_doc_seq() -> str:
 
 
 def extract_doc_uniq_id(doc_no: str | None) -> str | None:
-    """Extracts unique ID (e.g. '001') from `QTN.001 - 26/12/23 - Company` or `INV_001_26/12/23`."""
-    m = re.match(r"^(?:QTN|INV)[._-](\d+)\b", str(doc_no or "").strip(), re.IGNORECASE)
-    return m.group(1) if m else None
+    """
+    Extracts unique numeric ID (e.g. '001') from:
+    - New FY format: `QTN/26-27/12/001` or `INV/26-27/12/001-R1`
+    - Legacy formats: `QTN.001 - 23/12/26 - Company`, `INV_001_23/12/26`, `QTN-2026-001`
+    """
+    s = str(doc_no or "").strip()
+    m_fy = re.match(r"^(?:QTN|INV)/\d{2}-\d{2}/\d{2}/(\d+)", s, re.IGNORECASE)
+    if m_fy:
+        return m_fy.group(1)
+    m_leg = re.match(r"^(?:QTN|INV)[._-](?:\d{4}-)?(\d+)\b", s, re.IGNORECASE)
+    return m_leg.group(1) if m_leg else None
 
 
-def make_quotation_no(billed_to: str, now: datetime | None = None) -> str:
+def make_quotation_no(billed_to: str = "", now: datetime | None = None) -> str:
     """
-    Formats Quotation No as `QTN.<UNIQ_ID> - DD/MM/YY - <Company Name>`,
-    e.g. `QTN.001 - 23/12/26 - Taj Rambagh`. Each company/client gets a distinct unique ID.
+    Formats Quotation No as `QTN/<FY>/<MM>/<UNIQ_ID>`,
+    e.g. `QTN/26-27/12/001`. Financial year auto-updates every April 1.
     """
-    uniq_id = _next_uniq_doc_seq()
     dt = now or datetime.now(IST)
-    co = _clean_company_display(billed_to)
-    return f"QTN.{uniq_id} - {dt.strftime('%d/%m/%y')} - {co}"
+    fy = get_financial_year(dt)
+    uniq_id = _next_uniq_doc_seq(fy)
+    return f"QTN/{fy}/{dt.strftime('%m')}/{uniq_id}"
 
 
 def make_invoice_no(now: datetime | None = None, source_qtn_no: str | None = None) -> str:
     """
-    Formats Invoice No as `INV_<UNIQ_ID>_DD/MM/YY` (e.g. `INV_001_23/12/26`).
-    Reuses the exact `<UNIQ_ID>` from `source_qtn_no` so QTN & INV share the same unique number per client.
+    Formats Invoice No as `INV/<FY>/<MM>/<UNIQ_ID>` (e.g. `INV/26-27/12/001`).
+    Reuses `<UNIQ_ID>` from `source_qtn_no` when available; Financial year auto-updates every April 1.
     """
-    uniq_id = extract_doc_uniq_id(source_qtn_no) or _next_uniq_doc_seq()
     dt = now or datetime.now(IST)
-    return f"INV_{uniq_id}_{dt.strftime('%d/%m/%y')}"
+    fy = get_financial_year(dt)
+    uniq_id = extract_doc_uniq_id(source_qtn_no) or _next_uniq_doc_seq(fy)
+    return f"INV/{fy}/{dt.strftime('%m')}/{uniq_id}"
 
 
 def safe_pdf_filename(doc_no: str, billed_to: str = "") -> str:
-    """Converts `/` -> `-` for OS/Telegram safe `.pdf` attachment filenames."""
+    """Converts `/` -> `-` for OS/Telegram safe `.pdf` attachment filenames (includes company name)."""
     clean_doc = re.sub(r'[<>:"/\\|?*]+', "-", str(doc_no or "DOC")).strip(" .-_") or "DOC"
-    if clean_doc.upper().startswith("QTN."):
-        return f"{clean_doc}.pdf"
     safe_client = re.sub(r"[^A-Za-z0-9_-]+", "_", str(billed_to or "Client")).strip("_")[:24]
     return f"{clean_doc}_{safe_client}.pdf" if safe_client else f"{clean_doc}.pdf"
 
