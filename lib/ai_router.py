@@ -72,7 +72,7 @@ _AGENT_SYSTEM_PROMPT = (
     "   - Change qty/delete item -> `modify_or_remove_items`; discount/transport/marketing -> `set_charges`.\n"
     "4. QUOTATION-FIRST, COMPANY RECORDS & 7-DAY INVOICE CONVERSION:\n"
     "   - Owner asks 'generate quotation for <Company>' / '<Company> ka quotation do' -> call `load_client_quotation(client_name)` (and if owner explicitly asked to generate/send PDF immediately and record is found, also call `generate_pdf_and_update_sheet`).\n"
-    "   - Owner asks 'generate invoice for <Company>' / '<Company> ka invoice banao' (even 7+ days old!) -> call `convert_company_to_invoice(client_name)` (QTN unique ID is preserved on `INV_<ID>_YY/MM/DD`).\n"
+    "   - Owner asks 'generate invoice for <Company>' / '<Company> ka invoice banao' (even 7+ days old!) -> call `convert_company_to_invoice(client_name)` (QTN unique ID is preserved on `INV_<ID>_DD/MM/YY`).\n"
     "   - NEVER bypass Quotation-first for brand-new unsaved clients.\n"
     "   - Show summary -> `show_quotation`; generate PDF -> apply edits FIRST + `generate_pdf_and_update_sheet`.\n"
     "   - Call `start_new_quotation` ONLY on explicit reset ('naya bill shuru karo', 'start fresh', '/new').\n"

@@ -387,7 +387,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "convert_company_to_invoice",
-        "description": "Convert a company's previously generated & agreed QUOTATION (from Redis or Google Sheets, even 7+ days old) into an INVOICE (INV_<ID>_YY/MM/DD). Call whenever owner says 'generate invoice for <Company>' or '<Company> ka invoice banao'.",
+        "description": "Convert a company's previously generated & agreed QUOTATION (from Redis or Google Sheets, even 7+ days old) into an INVOICE (INV_<ID>_DD/MM/YY). Call whenever owner says 'generate invoice for <Company>' or '<Company> ka invoice banao'.",
         "parameters": {
             "type": "object",
             "properties": {

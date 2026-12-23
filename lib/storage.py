@@ -125,23 +125,23 @@ def extract_doc_uniq_id(doc_no: str | None) -> str | None:
 
 def make_quotation_no(billed_to: str, now: datetime | None = None) -> str:
     """
-    Formats Quotation No as `QTN.<UNIQ_ID> - YY/MM/DD - <Company Name>`,
-    e.g. `QTN.001 - 26/12/23 - Taj Rambagh`. Each company/client gets a distinct unique ID.
+    Formats Quotation No as `QTN.<UNIQ_ID> - DD/MM/YY - <Company Name>`,
+    e.g. `QTN.001 - 23/12/26 - Taj Rambagh`. Each company/client gets a distinct unique ID.
     """
     uniq_id = _next_uniq_doc_seq()
     dt = now or datetime.now(IST)
     co = _clean_company_display(billed_to)
-    return f"QTN.{uniq_id} - {dt.strftime('%y/%m/%d')} - {co}"
+    return f"QTN.{uniq_id} - {dt.strftime('%d/%m/%y')} - {co}"
 
 
 def make_invoice_no(now: datetime | None = None, source_qtn_no: str | None = None) -> str:
     """
-    Formats Invoice No as `INV_<UNIQ_ID>_YY/MM/DD` (e.g. `INV_001_26/12/23`).
+    Formats Invoice No as `INV_<UNIQ_ID>_DD/MM/YY` (e.g. `INV_001_23/12/26`).
     Reuses the exact `<UNIQ_ID>` from `source_qtn_no` so QTN & INV share the same unique number per client.
     """
     uniq_id = extract_doc_uniq_id(source_qtn_no) or _next_uniq_doc_seq()
     dt = now or datetime.now(IST)
-    return f"INV_{uniq_id}_{dt.strftime('%y/%m/%d')}"
+    return f"INV_{uniq_id}_{dt.strftime('%d/%m/%y')}"
 
 
 def safe_pdf_filename(doc_no: str, billed_to: str = "") -> str:

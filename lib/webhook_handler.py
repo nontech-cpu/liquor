@@ -574,7 +574,7 @@ def _assign_doc_no_for_issue(draft: dict[str, Any], taken_in_batch: set[str] | N
         return draft["doc_no"]
 
     cur_qtn = str(draft.get("doc_no") or "")
-    has_new_qtn_fmt = bool(re.match(r"^QTN\.\d+\s*-\s*\d{2}/\d{2}/\d{2}\s*-", cur_qtn))
+    has_new_qtn_fmt = bool(re.match(r"^QTN\.\d+\s*-\s*\d{2}/\d{2}/\d{2}\s*-", cur_qtn)) and (" - 26/12/" not in cur_qtn)
     if not cur_qtn or not has_new_qtn_fmt:
         draft.pop("_is_revision", None)
         draft["doc_no"] = make_quotation_no(str(draft.get("billed_to") or "Client"))

@@ -673,7 +673,7 @@ def run_tests():
     from lib.storage import save_recent_order as _save_ord, get_json as _get_json
     day1_item = {**lions_hits[0], "quantity": 10}
     orig_mrp = float(day1_item["mrp"])
-    qtn_fairmont = "QTN.077 - 26/12/16 - Fairmont Jaipur"
+    qtn_fairmont = "QTN.077 - 16/12/26 - Fairmont Jaipur"
     _save_ord({
         "doc_title": "QUOTATION",
         "doc_no": qtn_fairmont,
@@ -717,7 +717,7 @@ def run_tests():
             webhook_mod.process_telegram_update(msg_u("Fairmont Jaipur ka invoice banao"))
             s_inv = get_user_session(1001)
             inv_d = s_inv["draft"]
-            today_yy = datetime.now(IST).strftime("%y/%m/%d")
+            today_yy = datetime.now(IST).strftime("%d/%m/%y")
             assert inv_d["doc_title"] == "INVOICE"
             assert inv_d["source_qtn_no"] == qtn_fairmont
             assert inv_d["doc_no"] == f"INV_077_{today_yy}", inv_d["doc_no"]
