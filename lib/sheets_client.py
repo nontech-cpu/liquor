@@ -214,13 +214,24 @@ def log_order_to_sheet(draft: dict[str, Any], created_by: str) -> dict[str, Any]
 
 
 def log_batch_orders_to_sheet(drafts: list[dict[str, Any]], created_by: str) -> dict[str, Any]:
-    """Logs 1..N multi-outlet orders to Google Sheets in a single bridge HTTP call."""
+    """
+    Logs 1..N multi-outlet orders to Google Sheets in a single `batch_append_orders` call.
+    Automatically falls back to per-order `append_order` if an older Apps Script version returns Unknown action.
+    """
     payloads = [_build_order_payload(d, created_by) for d in drafts]
     if not payloads:
         return {"ok": True, "count": 0}
     if not sheets_configured():
         return _append_local_orders(payloads)
-    return _post_bridge({"action": "batch_append_orders", "orders": payloads})
+    res = _post_bridge({"action": "batch_append_orders", "orders": payloads})
+    if not res.get("ok") and "unknown action" in str(res.get("error") or "").lower():
+        last_res: dict[str, Any] = {"ok": False, "error": "empty"}
+        for p in payloads:
+            last_res = _post_bridge({"action": "append_order", "order": p})
+            if not last_res.get("ok"):
+                return last_res
+        return {**last_res, "count": len(payloads), "fallback_single": True}
+    return res
 
 
 def lookup_orders_from_sheet(

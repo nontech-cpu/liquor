@@ -701,7 +701,7 @@ def _execute_batch_pdfs_and_sheet(
         sres = log_batch_orders_to_sheet(valid_drafts, created_by=created_by)
         if sres.get("ok") and sres.get("sheet_url"):
             sheet_url = sres["sheet_url"]
-            sheet_note = f"\n📊 Google Sheet updated ({len(valid_drafts)} orders logged!)"
+            sheet_note = f"\n📊 Google Sheet updated ({len(valid_drafts)} orders logged!)\n{sheet_url}"
         elif sres.get("ok") and sres.get("local_path"):
             sheet_note = f"\n📊 Local Sheet updated ({len(valid_drafts)} orders)"
         elif not sres.get("skipped"):
