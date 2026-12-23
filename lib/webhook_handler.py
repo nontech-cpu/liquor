@@ -631,6 +631,12 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
         kb_rows.append(action_row)
 
         src_note = f"\nRef QTN: {draft['source_qtn_no']}" if draft.get("source_qtn_no") else ""
+        is_qtn_doc = str(draft.get("doc_title") or "QUOTATION").upper() == "QUOTATION"
+        hint_line = (
+            f"💡 Edit karne ya Invoice banane ke liye seedha bol/likh dein (e.g. 'Generate invoice for {draft['billed_to']}')."
+            if is_qtn_doc
+            else "💡 Edit karke dubara PDF banana ho toh seedha bol/likh dein (ya New Quotation dabayein)."
+        )
         tg.send_document(
             chat_id,
             filename,
@@ -640,8 +646,7 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
                 f"Client: {draft['billed_to']}{src_note}\n"
                 f"Total: {format_inr(totals['total'])}"
                 f"{sheet_status}\n\n"
-                "💡 Edit karne ya Invoice banane ke liye seedha bol/likh dein (e.g. 'Generate invoice for "
-                f"{draft['billed_to']}')."
+                f"{hint_line}"
             ),
             parse_mode="",
             reply_markup={"inline_keyboard": kb_rows},
