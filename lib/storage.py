@@ -153,8 +153,13 @@ def make_invoice_no(now: datetime | None = None, source_qtn_no: str | None = Non
 
 
 def safe_pdf_filename(doc_no: str, billed_to: str = "") -> str:
-    """Converts `/` -> `-` for OS/Telegram safe `.pdf` attachment filenames (includes company name)."""
-    clean_doc = re.sub(r'[<>:"/\\|?*]+', "-", str(doc_no or "DOC")).strip(" .-_") or "DOC"
+    """
+    Replaces ASCII `/` with Unicode division slash `∕` (U+2215) so OS/Telegram filenames
+    visually display `QTN∕26-27∕12∕001_Company.pdf` & `INV∕26-27∕12∕001_Company.pdf`
+    without triggering path-separator truncation on Windows, macOS, Linux, or Telegram.
+    """
+    clean_doc = str(doc_no or "DOC").replace("/", "\u2215")
+    clean_doc = re.sub(r'[<>:"\\|?*]+', "-", clean_doc).strip(" .-_") or "DOC"
     safe_client = re.sub(r"[^A-Za-z0-9_-]+", "_", str(billed_to or "Client")).strip("_")[:24]
     return f"{clean_doc}_{safe_client}.pdf" if safe_client else f"{clean_doc}.pdf"
 

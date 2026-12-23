@@ -167,7 +167,7 @@ def run_tests():
                 "data": "confirm:generate",
             }
         })
-        assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN-")
+        assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN\u2215"), sent_docs[0][1]
         assert len(sheet_calls) == 1 and sheet_calls[0][0]["billed_to"] == "Anheuser Busch InBev India Limited"
         assert "Google Sheet auto-created" in sent_docs[0][3]
     # 6. Verify Tool-Calling AI Agent (Gemini STT + Function Calling -> Groq Fallback, Noise Gate & Revisions)
@@ -651,11 +651,11 @@ def run_tests():
         with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("generate_pdf_and_update_sheet", {"scope": "all"}), {"ok": True, "provider": "gemini", "tools": ["generate_pdf_and_update_sheet"], "reply": ""})[-1]):
             webhook_mod.process_telegram_update(msg_u("teeno quotation PDF generate karo"))
             assert len(sent_docs) == 3
-            assert sent_docs[0][1].startswith("QTN-") and "2_Brothers" in sent_docs[0][1], sent_docs[0][1]
-            assert sent_docs[1][1].startswith("QTN-") and "VIP_Lounge" in sent_docs[1][1], sent_docs[1][1]
-            assert sent_docs[2][1].startswith("QTN-") and "Pool_Bar" in sent_docs[2][1], sent_docs[2][1]
+            assert sent_docs[0][1].startswith("QTN\u2215") and "2_Brothers" in sent_docs[0][1], sent_docs[0][1]
+            assert sent_docs[1][1].startswith("QTN\u2215") and "VIP_Lounge" in sent_docs[1][1], sent_docs[1][1]
+            assert sent_docs[2][1].startswith("QTN\u2215") and "Pool_Bar" in sent_docs[2][1], sent_docs[2][1]
             # Verify each outlet got a distinct QTN unique ID within the Financial Year
-            uids = {d[1].split("_")[0].split("-")[-1] for d in sent_docs}
+            uids = {d[1].split("_")[0].split("\u2215")[-1] for d in sent_docs}
             assert len(uids) == 3 and all(u.isdigit() for u in uids), uids
             assert len(batch_sheet_calls) == 1 and len(batch_sheet_calls[0][0]) == 3
     print("[PASS] Multi-outlet 3-bar batch quotations, targeted edit & single-call batch PDF+Sheet verified!")
@@ -740,8 +740,8 @@ def run_tests():
             "callback_query": {"id": "cb_inv_gen", "from": {"id": 1001}, "message": {"chat": {"id": 1001}, "message_id": 201}, "data": "confirm:generate"}
         })
         assert len(sent_docs) == 1
-        safe_fy_mm = expected_fy_mm.replace("/", "-")
-        assert sent_docs[0][1] == f"INV-{safe_fy_mm}-077_Fairmont_Jaipur.pdf", sent_docs[0][1]
+        safe_fy_mm = expected_fy_mm.replace("/", "\u2215")
+        assert sent_docs[0][1] == f"INV\u2215{safe_fy_mm}\u2215077_Fairmont_Jaipur.pdf", sent_docs[0][1]
         assert sheet_calls[0][0]["source_qtn_no"] == qtn_fairmont
         recent_all = _get_json("rsbcl:recent_orders") or []
         qtn_row = [r for r in recent_all if r.get("doc_no") == qtn_fairmont][0]
