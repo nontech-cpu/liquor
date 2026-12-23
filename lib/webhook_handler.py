@@ -24,20 +24,32 @@ if str(ROOT_DIR) not in sys.path:
 from lib import telegram_api as tg
 from lib.agent_tools import (
     DraftToolSession,
+    compute_mrp_diffs,
+    ensure_batch_queue,
     is_asr_noise,
     missing_required_fields,
     new_empty_draft,
     normalize_date_str,
     recalc_percent_discount,
 )
-from lib.ai_router import MAX_VOICE_BYTES, MAX_VOICE_SECONDS, is_obvious_off_topic, run_quotation_agent
-from lib.brand_matcher import normalize_text, parse_and_match_lines, search_brands
+from lib.ai_router import (
+    MAX_DOC_BYTES,
+    MAX_VOICE_BYTES,
+    MAX_VOICE_SECONDS,
+    apply_extraction_correction,
+    extract_document_insights,
+    is_obvious_off_topic,
+    run_quotation_agent,
+    transcribe_voice,
+)
+from lib.brand_matcher import match_brand_strict, normalize_text, parse_and_match_lines, search_brands
 from lib.iems_sync import export_pricelist_excel_bytes, sync_rsbcl_prices
 from lib.pdf_reportlab import compute_totals, format_inr, generate_pdf_bytes, number_to_words_inr
 from lib.sheets_client import (
     ensure_local_sheet_bytes,
     ensure_sheet_created,
     get_cached_sheet_url,
+    log_batch_orders_to_sheet,
     log_order_to_sheet,
     sheets_configured,
 )
@@ -46,7 +58,9 @@ from lib.storage import (
     clear_user_session,
     get_pricelist,
     get_user_session,
-    next_doc_no,
+    make_invoice_no,
+    make_quotation_no,
+    safe_pdf_filename,
     save_recent_order,
     save_user_session,
 )
@@ -69,27 +83,7 @@ def is_authorized(user_id: int | None) -> bool:
 
 
 def _new_draft() -> dict[str, Any]:
-    default_title = os.getenv("DEFAULT_DOC_TITLE", "QUOTATION").strip().upper()
-    if default_title not in {"QUOTATION", "INVOICE"}:
-        default_title = "QUOTATION"
-    return {
-        "doc_title": default_title,
-        "doc_no": "",
-        "billed_to": "",
-        "billed_extra": "",
-        "event_name": "",
-        "event_venue": "",
-        "event_date": "",
-        "items": [],
-        "discount": 0.0,
-        "discount_percent": 0.0,
-        "transportation": 0.0,
-        "marketing_cost": 0.0,
-        "pending_matches": [],
-        "edit_target": None,
-        "asked_charges": False,
-        "skipped_fields": [],
-    }
+    return new_empty_draft()
 
 
 def _recalc_percent_discount(draft: dict[str, Any]) -> None:
@@ -305,6 +299,11 @@ def _format_confirmation_text(draft: dict[str, Any]) -> str:
         f"Marketing Cost: `{format_inr(totals['marketing'])}`",
         f"💰 *TOTAL AMOUNT: {format_inr(totals['total'])}*",
         f"📝 _{number_to_words_inr(int(round(totals['total'])))}_",
+    ])
+    diffs = draft.get("mrp_diffs") or []
+    if diffs:
+        lines.append(f"⚠️ _{len(diffs)} brand(s) ka RSBCL MRP quotation ke baad badla hai (agreed QTN rate active hai)._")
+    lines.extend([
         "━━━━━━━━━━━━━━━━━━━━━━",
         "Check karein — kuch edit karna hai ya PDF generate karein?",
     ])
@@ -312,24 +311,28 @@ def _format_confirmation_text(draft: dict[str, Any]) -> str:
 
 
 def _confirmation_keyboard(draft: dict[str, Any]) -> dict[str, Any]:
-    other_title = "INVOICE" if draft.get("doc_title") == "QUOTATION" else "QUOTATION"
-    return {
-        "inline_keyboard": [
-            [{"text": "✅ Confirm & Generate PDF", "callback_data": "confirm:generate"}],
-            [
-                {"text": "✏️ Edit Item", "callback_data": "edit:menu_items"},
-                {"text": "➕ Add Item", "callback_data": "edit:add_item"},
-            ],
-            [
-                {"text": "💰 Edit Charges/Discount", "callback_data": "edit:charges"},
-                {"text": "📝 Edit Client/Event", "callback_data": "edit:client"},
-            ],
-            [
-                {"text": f"🔄 Switch to {other_title}", "callback_data": f"edit:toggle_title:{other_title}"},
-                {"text": "❌ Cancel", "callback_data": "confirm:cancel"},
-            ],
-        ]
-    }
+    rows: list[list[dict[str, str]]] = [
+        [{"text": "✅ Confirm & Generate PDF", "callback_data": "confirm:generate"}],
+        [
+            {"text": "✏️ Edit Item", "callback_data": "edit:menu_items"},
+            {"text": "➕ Add Item", "callback_data": "edit:add_item"},
+        ],
+        [
+            {"text": "💰 Edit Charges/Discount", "callback_data": "edit:charges"},
+            {"text": "📝 Edit Client/Event", "callback_data": "edit:client"},
+        ],
+    ]
+    if draft.get("mrp_diffs"):
+        rows.append([{"text": "🔄 Update to Latest RSBCL MRP", "callback_data": "revise:refresh_mrp"}])
+    # Strict Quotation-First: Show Switch to INVOICE only if already quoted/loaded from saved QTN
+    tail_row: list[dict[str, str]] = []
+    if draft.get("doc_title") == "QUOTATION" and (draft.get("doc_no") or draft.get("source_qtn_no")):
+        tail_row.append({"text": "🧾 Convert to INVOICE", "callback_data": "edit:toggle_title:INVOICE"})
+    elif draft.get("doc_title") == "INVOICE":
+        tail_row.append({"text": "🔄 Switch to QUOTATION", "callback_data": "edit:toggle_title:QUOTATION"})
+    tail_row.append({"text": "❌ Cancel", "callback_data": "confirm:cancel"})
+    rows.append(tail_row)
+    return {"inline_keyboard": rows}
 
 
 def _send_confirmation(chat_id: int, draft: dict[str, Any], message_id: int | None = None) -> None:
@@ -339,6 +342,43 @@ def _send_confirmation(chat_id: int, draft: dict[str, Any], message_id: int | No
         tg.edit_message_text(chat_id, message_id, text, reply_markup=kb)
     else:
         tg.send_message(chat_id, text, reply_markup=kb)
+
+
+def _send_batch_confirmation(chat_id: int, user_id: int, sess: dict[str, Any], message_id: int | None = None) -> None:
+    queue = ensure_batch_queue(sess)
+    sess["state"] = "BATCH_CONFIRM"
+    save_user_session(user_id, sess)
+
+    lines = [f"📦 *MULTI-OUTLET BATCH SUMMARY ({len(queue)} Quotations)*", "━━━━━━━━━━━━━━━━━━━━━━"]
+    grand_total = 0.0
+    kb: list[list[dict[str, str]]] = [[{"text": f"✅ Generate All {len(queue)} PDFs & Sheet", "callback_data": "batch:generate_all"}]]
+
+    for i, d in enumerate(queue):
+        totals = compute_totals(d)
+        grand_total += totals["total"]
+        outlet = d.get("outlet_name") or d.get("billed_to") or f"Outlet #{i+1}"
+        item_cnt = len(d.get("items") or [])
+        lines.append(
+            f"{i + 1}. *{_md(outlet)}*\n"
+            f"    Client: _{_md(d.get('billed_to') or '-')}_ | Date: `{d.get('event_date') or '-'}`\n"
+            f"    Items: `{item_cnt}` | Disc: `{format_inr(totals['discount'])}` → *{format_inr(totals['total'])}*"
+        )
+        kb.append([
+            {"text": f"✏️ Edit #{i+1} ({outlet[:18]})", "callback_data": f"batch:edit:{i}"},
+            {"text": f"📄 Only #{i+1}", "callback_data": f"batch:only:{i}"},
+        ])
+
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"💰 *COMBINED TOTAL: {format_inr(grand_total)}*",
+        "Kisi bhi outlet ko voice/text se edit karein ya neeche button dabayein:",
+    ])
+    kb.append([{"text": "❌ Cancel All", "callback_data": "confirm:cancel"}])
+    txt = "\n".join(lines)
+    if message_id is not None:
+        tg.edit_message_text(chat_id, message_id, txt, reply_markup={"inline_keyboard": kb})
+    else:
+        tg.send_message(chat_id, txt, reply_markup={"inline_keyboard": kb})
 
 
 def _send_cart_and_continue(chat_id: int, user_id: int, sess: dict[str, Any], header_note: str = "") -> None:
@@ -395,13 +435,26 @@ def _send_cart_and_continue(chat_id: int, user_id: int, sess: dict[str, Any], he
 
 
 def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[str, Any], user: dict[str, Any] | None = None) -> None:
+    queue = ensure_batch_queue(sess)
     draft = sess["draft"]
     pending = draft.get("pending_matches", [])
     if not pending:
+        # Advance to any next outlet in batch_queue that still has pending items
+        for idx, b_draft in enumerate(queue):
+            if b_draft.get("pending_matches"):
+                sess["active_idx"] = idx
+                sess["draft"] = b_draft
+                _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+                return
+
+        if len(queue) > 1:
+            _send_batch_confirmation(chat_id, user_id, sess)
+            return
+
         if draft.pop("queued_confirm_generate", False) and user is not None and not missing_required_fields(draft):
             _execute_pdf_and_sheet(chat_id, user_id, user, draft)
             return
-        if draft.get("asked_charges"):
+        if draft.get("asked_charges") or draft.get("doc_no") or draft.get("source_qtn_no"):
             sess["state"] = "CONFIRM"
             save_user_session(user_id, sess)
             _send_confirmation(chat_id, draft)
@@ -411,6 +464,7 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
 
     entry = pending[0]
     status = entry.get("status")
+    outlet_tag = f"[{entry.get('outlet_label') or draft.get('outlet_name')}] " if len(queue) > 1 and (entry.get("outlet_label") or draft.get("outlet_name")) else ""
 
     if status == "need_qty" and entry.get("selected"):
         sel = entry["selected"]
@@ -432,7 +486,7 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
         }
         tg.send_message(
             chat_id,
-            f"🔢 *{sel['display_name']}* (`{sel['pack_label']}` — {format_inr(sel['mrp'])})\n"
+            f"🔢 {outlet_tag}*{sel['display_name']}* (`{sel['pack_label']}` — {format_inr(sel['mrp'])})\n"
             "Kitni bottles chahiye? Number bolein/likhein ya neeche button dabayein:",
             reply_markup=kb,
         )
@@ -444,7 +498,7 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
         save_user_session(user_id, sess)
         tg.send_message(
             chat_id,
-            f"⚠️ *'{entry['raw_line']}'* exact naam hamari RSBCL price list mein nahi mila.\n"
+            f"⚠️ {outlet_tag}*'{entry['raw_line']}'* exact naam hamari RSBCL price list mein nahi mila.\n"
             "Sahi brand naam likhein ya Skip karein:",
             reply_markup={"inline_keyboard": [[{"text": "⏭ Skip This Item", "callback_data": "pick:skip"}]]},
         )
@@ -467,7 +521,7 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
         req_lbl = "1L (1000ML)" if req_p == 1000 else f"{req_p}ML"
         tg.send_message(
             chat_id,
-            f"⚠️ *'{entry['query']}'* **{req_lbl}** mein price list mein available nahi hai.\n"
+            f"⚠️ {outlet_tag}*'{entry['query']}'* **{req_lbl}** mein price list mein available nahi hai.\n"
             f"Available pack sizes: {packs_txt}\n"
             "Neeche available option select karein ya Skip dabayein:",
             reply_markup={"inline_keyboard": kb},
@@ -477,7 +531,7 @@ def _process_next_ambiguous_or_confirm(chat_id: int, user_id: int, sess: dict[st
     qty_hint = f"(Qty: `{entry['quantity']}`)" if entry.get("quantity") else "(Select karke Qty batayein)"
     tg.send_message(
         chat_id,
-        f"🔍 *'{entry['raw_line']}'* ke liye multiple variants mile {qty_hint}.\nSahi brand/size select karein:",
+        f"🔍 {outlet_tag}*'{entry['raw_line']}'* ke liye multiple variants mile {qty_hint}.\nSahi brand/size select karein:",
         reply_markup={"inline_keyboard": kb},
     )
 
@@ -510,6 +564,30 @@ def _apply_charges_text(draft: dict[str, Any], text: str) -> None:
             draft["marketing_cost"] = nums[2]
 
 
+def _assign_doc_no_for_issue(draft: dict[str, Any], taken_in_batch: set[str] | None = None) -> str:
+    doc_title = str(draft.get("doc_title") or "QUOTATION").upper()
+    if doc_title == "INVOICE":
+        if not str(draft.get("doc_no") or "").upper().startswith("INV_"):
+            draft["doc_no"] = make_invoice_no()
+        elif draft.pop("_is_revision", False):
+            draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
+        return draft["doc_no"]
+
+    if draft.pop("_is_revision", False) and draft.get("doc_no"):
+        draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
+    elif not draft.get("doc_no"):
+        cand = make_quotation_no(str(draft.get("billed_to") or "Client"))
+        if taken_in_batch is not None:
+            base = cand
+            n = 2
+            while cand.lower() in taken_in_batch:
+                cand = f"{base}-{n}"
+                n += 1
+            taken_in_batch.add(cand.lower())
+        draft["doc_no"] = cand
+    return draft["doc_no"]
+
+
 def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], draft: dict[str, Any], msg_id: int | None = None) -> None:
     if not draft.get("items"):
         tg.send_message(chat_id, "⚠️ Kam se kam 1 item add karein before generating PDF.")
@@ -523,14 +601,9 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
         pass
 
     try:
-        if draft.pop("_is_revision", False) and draft.get("doc_no"):
-            draft["doc_no"] = _next_revision_doc_no(str(draft["doc_no"]))
-        elif not draft.get("doc_no"):
-            draft["doc_no"] = next_doc_no(str(draft.get("doc_title") or "QUOTATION"))
-
+        _assign_doc_no_for_issue(draft)
         pdf_bytes = generate_pdf_bytes(draft)
-        safe_client = "".join(c if c.isalnum() or c in " -_" else "_" for c in str(draft.get("billed_to") or "Client")).strip()
-        filename = f"{draft['doc_no']}_{safe_client[:28]}.pdf"
+        filename = safe_pdf_filename(str(draft["doc_no"]), str(draft.get("billed_to") or "Client"))
 
         totals = compute_totals(draft)
         created_by = f"{user.get('first_name', '')} ({user_id})".strip()
@@ -551,32 +624,38 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
         except Exception as exc:
             sheet_status = f"\n⚠️ Sheet log failed: {exc}"
 
-        kb_rows.append([
+        action_row: list[dict[str, str]] = [
             {"text": "✏️ Edit / Revise This", "callback_data": "revise:open"},
             {"text": "🆕 New Quotation", "callback_data": "revise:new"},
-        ])
+        ]
+        if str(draft.get("doc_title") or "QUOTATION").upper() == "QUOTATION":
+            kb_rows.append([{"text": "🧾 Generate Invoice (INV)", "callback_data": "revise:to_invoice"}])
+        kb_rows.append(action_row)
 
+        src_note = f"\nRef QTN: {draft['source_qtn_no']}" if draft.get("source_qtn_no") else ""
         tg.send_document(
             chat_id,
             filename,
             pdf_bytes,
             caption=(
                 f"✅ {draft['doc_title']} Ready: {draft['doc_no']}\n"
-                f"Client: {draft['billed_to']}\n"
+                f"Client: {draft['billed_to']}{src_note}\n"
                 f"Total: {format_inr(totals['total'])}"
                 f"{sheet_status}\n\n"
-                "💡 Edit karke dubara PDF banana ho toh seedha bol/likh dein (ya New Quotation dabayein)."
+                "💡 Edit karne ya Invoice banane ke liye seedha bol/likh dein (e.g. 'Generate invoice for "
+                f"{draft['billed_to']}')."
             ),
             parse_mode="",
             reply_markup={"inline_keyboard": kb_rows},
         )
 
-        # Preserve completed quotation in COMPLETED state & save to recent orders memory (Redis + Sheets)
         draft["pending_matches"] = []
         draft["queued_confirm_generate"] = False
         save_recent_order(draft)
         save_user_session(user_id, {
             "state": "COMPLETED",
+            "batch_queue": [draft],
+            "active_idx": 0,
             "draft": draft,
             "history": [],
         })
@@ -586,6 +665,82 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
         except Exception:
             pass
         raise
+
+
+def _execute_batch_pdfs_and_sheet(
+    chat_id: int,
+    user_id: int,
+    user: dict[str, Any],
+    queue: list[dict[str, Any]],
+    msg_id: int | None = None,
+) -> None:
+    valid_drafts = [d for d in queue if d.get("items")]
+    if not valid_drafts:
+        tg.send_message(chat_id, "⚠️ Kisi bhi quotation mein items nahi hain.")
+        return
+
+    try:
+        status_msg = f"⏳ {len(valid_drafts)} PDFs generate aur Google Sheet update ho rahi hai..."
+        if msg_id is not None:
+            tg.edit_message_text(chat_id, msg_id, status_msg, parse_mode="")
+        else:
+            tg.send_message(chat_id, status_msg, parse_mode="")
+    except Exception:
+        pass
+
+    taken_docs: set[str] = set()
+    pdfs: list[tuple[dict[str, Any], bytes, str]] = []
+    for d in valid_drafts:
+        _assign_doc_no_for_issue(d, taken_in_batch=taken_docs)
+        pdf_bytes = generate_pdf_bytes(d)
+        filename = safe_pdf_filename(str(d["doc_no"]), str(d.get("billed_to") or "Client"))
+        pdfs.append((d, pdf_bytes, filename))
+
+    created_by = f"{user.get('first_name', '')} ({user_id})".strip()
+    sheet_url = ""
+    sheet_note = ""
+    try:
+        sres = log_batch_orders_to_sheet(valid_drafts, created_by=created_by)
+        if sres.get("ok") and sres.get("sheet_url"):
+            sheet_url = sres["sheet_url"]
+            sheet_note = f"\n📊 Google Sheet updated ({len(valid_drafts)} orders logged!)"
+        elif sres.get("ok") and sres.get("local_path"):
+            sheet_note = f"\n📊 Local Sheet updated ({len(valid_drafts)} orders)"
+        elif not sres.get("skipped"):
+            sheet_note = f"\n⚠️ Sheet log error: {sres.get('error')}"
+    except Exception as exc:
+        sheet_note = f"\n⚠️ Sheet log failed: {exc}"
+
+    for i, (d, pdf_bytes, filename) in enumerate(pdfs):
+        totals = compute_totals(d)
+        kb: list[list[dict[str, str]]] = []
+        if sheet_url and i == len(pdfs) - 1:
+            kb.append([{"text": "📊 Open Google Sheet", "url": sheet_url}])
+        if i == len(pdfs) - 1:
+            kb.append([{"text": "🆕 New Quotation", "callback_data": "revise:new"}])
+        d["pending_matches"] = []
+        save_recent_order(d)
+        tg.send_document(
+            chat_id,
+            filename,
+            pdf_bytes,
+            caption=(
+                f"✅ [{i + 1}/{len(pdfs)}] {d['doc_title']}: {d['doc_no']}\n"
+                f"Client: {d['billed_to']}\n"
+                f"Total: {format_inr(totals['total'])}"
+                f"{sheet_note if i == len(pdfs) - 1 else ''}"
+            ),
+            parse_mode="",
+            reply_markup={"inline_keyboard": kb} if kb else None,
+        )
+
+    save_user_session(user_id, {
+        "state": "COMPLETED",
+        "batch_queue": valid_drafts,
+        "active_idx": 0,
+        "draft": valid_drafts[0],
+        "history": [],
+    })
 
 
 def _run_agent_turn(
@@ -611,6 +766,7 @@ def _run_agent_turn(
         audio_bytes=audio_bytes,
         mime_type=mime_type,
         state=cur_state,
+        batch_queue=sess.get("batch_queue"),
     )
 
     if not agent_res.get("ok"):
@@ -645,14 +801,17 @@ def _run_agent_turn(
         tg.send_message(chat_id, f"{heard_line}{reply}")
         return
 
-    # Deterministic single-field fallback only if no tool acted while bot awaited a simple answer
     any_tool_acted = bool(
         tool_sess.updates
         or tool_sess.pending_new
         or tool_sess.ui["show_summary"]
+        or tool_sess.ui["show_batch"]
         or tool_sess.ui["generate_pdf"]
+        or tool_sess.ui["generate_batch"]
         or tool_sess.ui["reset"]
         or tool_sess.ui["search_results"]
+        or tool_sess.ui["invoice_candidates"]
+        or tool_sess.ui["quotation_required_for"]
     )
     if not any_tool_acted and cur_state in {"ASK_BILLED_TO", "ASK_EVENT_NAME", "ASK_EVENT_VENUE", "ASK_EVENT_DATE", "ASK_CHARGES"}:
         _apply_awaited_state_fallback(
@@ -664,21 +823,58 @@ def _run_agent_turn(
         )
 
     draft = tool_sess.draft
-    prior_pending = list(draft.get("pending_matches") or []) if cur_state == "WAIT_PICK" else []
-    # Deduplicate by normalized brand query so identical items (e.g. Lions Pride) never stack repeatedly
-    merged_pending: list[dict[str, Any]] = []
-    seen_queries: set[str] = set()
-    for p_entry in list(tool_sess.pending_new) + prior_pending:
-        q_key = normalize_text(str(p_entry.get("query") or p_entry.get("raw_line") or ""))
-        if q_key and q_key in seen_queries:
-            continue
-        if q_key:
-            seen_queries.add(q_key)
-        merged_pending.append(p_entry)
-    draft["pending_matches"] = merged_pending
+    queue = ensure_batch_queue(sess)
+    # In single-draft WAIT_PICK, preserve remaining queued picks ahead unless cleared; batch upsert already populated all drafts cleanly
+    if len(queue) == 1:
+        prior_pending = list(draft.get("pending_matches") or []) if cur_state == "WAIT_PICK" else []
+        merged_pending: list[dict[str, Any]] = []
+        seen_queries: set[str] = set()
+        for p_entry in list(tool_sess.pending_new) + prior_pending:
+            q_key = normalize_text(str(p_entry.get("query") or p_entry.get("raw_line") or ""))
+            if q_key and q_key in seen_queries:
+                continue
+            if q_key:
+                seen_queries.add(q_key)
+            merged_pending.append(p_entry)
+        draft["pending_matches"] = merged_pending
 
-    # Priority 1: Pick buttons for ambiguous or unmatched bottles (new first, then remaining prior queue)
-    if draft["pending_matches"]:
+    # Priority 0: Multiple Quotations found for Invoice conversion -> let owner pick exact QTN
+    if tool_sess.ui.get("invoice_candidates"):
+        cands = tool_sess.ui["invoice_candidates"]
+        sess["invoice_candidates"] = cands
+        save_user_session(user_id, sess)
+        kb = []
+        lines = [f"{heard_line}🧾 *Multiple Quotations mile — kis Quotation ka Invoice banana hai?*"]
+        for i, rec in enumerate(cands):
+            st_lbl = rec.get("status") or "QUOTED"
+            dt_lbl = rec.get("event_date") or rec.get("saved_at", "")[:10]
+            lines.append(f"{i + 1}. `{rec.get('doc_no')}` — *{_md(rec.get('billed_to'))}* ({dt_lbl}) [{st_lbl}]")
+            kb.append([{"text": f"{i + 1}. {rec.get('doc_no')} ({dt_lbl})"[:58], "callback_data": f"invpick:{i}"}])
+        tg.send_message(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": kb})
+        return
+
+    # Priority 0B: Quotation-First guard when Invoice requested for company with 0 saved Quotations
+    if tool_sess.ui.get("quotation_required_for"):
+        co = tool_sess.ui["quotation_required_for"]
+        fresh = new_empty_draft()
+        fresh["billed_to"] = co
+        fresh["outlet_name"] = co
+        sess["batch_queue"] = [fresh]
+        sess["active_idx"] = 0
+        sess["draft"] = fresh
+        _record_turn(sess, transcript, f"Quotation required first for {co}")
+        save_user_session(user_id, sess)
+        tg.send_message(
+            chat_id,
+            f"{heard_line}⚠️ *'{_md(co)}'* ka koi saved *Quotation* records mein nahi mila.\n\n"
+            f"Rule ke hisab se pehle *Quotation (`QTN.<Company>`)* generate hota hai, seller ke agree hone par hi *Invoice (`INV_...`)* banta hai.\n"
+            f"Maine *{_md(co)}* ka naya Quotation start kar diya hai — ab bottles aur date bolein/likhein:",
+        )
+        return
+
+    # Priority 1: Pick buttons for ambiguous or unmatched bottles across active draft / batch
+    any_pending = any(d.get("pending_matches") for d in queue)
+    if any_pending:
         if tool_sess.ui.get("queued_generate_pdf"):
             draft["queued_confirm_generate"] = True
         _record_turn(sess, transcript, "Pick variant")
@@ -691,7 +887,17 @@ def _run_agent_turn(
         _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
         return
 
-    # Priority 2: Generate PDF + Update Google Sheet
+    # Priority 2: Batch Generate ALL PDFs + Update Google Sheet
+    if tool_sess.ui.get("generate_batch"):
+        if heard_line or tool_sess.updates:
+            upd = f"✅ *Updated:* {_md(', '.join(tool_sess.updates[:5]))}" if tool_sess.updates else ""
+            msg_note = f"{heard_line}{upd}".strip()
+            if msg_note:
+                tg.send_message(chat_id, msg_note)
+        _execute_batch_pdfs_and_sheet(chat_id, user_id, user, queue)
+        return
+
+    # Priority 2B: Generate Single PDF + Update Google Sheet
     if tool_sess.ui["generate_pdf"]:
         if heard_line or tool_sess.updates:
             upd = f"✅ *Updated:* {_md(', '.join(tool_sess.updates[:5]))}" if tool_sess.updates else ""
@@ -701,7 +907,18 @@ def _run_agent_turn(
         _execute_pdf_and_sheet(chat_id, user_id, user, draft)
         return
 
-    # Priority 3: Show Live Quotation Summary Card anytime ("quotation dikhao")
+    # Priority 3: Batch Master Card (when >1 outlets exist)
+    if tool_sess.ui.get("show_batch") or (len(queue) > 1 and tool_sess.mutated):
+        _record_turn(sess, transcript, "Show Batch")
+        if heard_line or tool_sess.updates:
+            upd = f"✅ *Updated:* {_md(', '.join(tool_sess.updates[:5]))}" if tool_sess.updates else ""
+            note = f"{heard_line}{upd}".strip()
+            if note:
+                tg.send_message(chat_id, note)
+        _send_batch_confirmation(chat_id, user_id, sess)
+        return
+
+    # Priority 3B: Show Live Single Quotation Summary Card
     if tool_sess.ui["show_summary"]:
         sess["state"] = "CONFIRM"
         _record_turn(sess, transcript, "Show Quotation")
@@ -743,6 +960,253 @@ def _run_agent_turn(
     _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix=prefix, history_user_msg=transcript)
 
 
+_EXTRACT_APPROVE_RE = re.compile(
+    r"^\s*(?:ok|okay|haan|han|yes|yep|confirm|sahi\s*hai|proceed|theek\s*hai|done|banao|banana|karo)\b[!.\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _format_extraction_preview(extracted: dict[str, Any], catalog_items: list[dict[str, Any]]) -> str:
+    """Formats extracted insights + live RSBCL verification card before creating drafts."""
+    lines = [
+        "📄 *UPLOADED DOCUMENT INSIGHTS*",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"🔎 *Type:* `{_md(extracted.get('doc_type_detected') or 'document')}`",
+        f"💡 *Summary:* {_md(extracted.get('insights_summary') or '-')}",
+    ]
+    warnings = extracted.get("warnings") or []
+    if warnings:
+        lines.append("⚠️ *Checks / Warnings:*")
+        for w in warnings[:4]:
+            lines.append(f"  • _{_md(w)}_")
+
+    for gi, grp in enumerate(extracted.get("groups") or [], start=1):
+        lines.append("")
+        hdr_lbl = grp.get("billed_to") or grp.get("outlet_name") or f"Order #{gi}"
+        lines.append(f"*[{gi}] Client / Outlet:* *{_md(hdr_lbl)}*")
+        meta_bits = []
+        if grp.get("event_name"):
+            meta_bits.append(f"Event: {_md(grp['event_name'])}")
+        if grp.get("event_venue"):
+            meta_bits.append(f"Venue: {_md(grp['event_venue'])}")
+        if grp.get("event_date"):
+            meta_bits.append(f"Date: `{grp['event_date']}`")
+        if meta_bits:
+            lines.append("   " + " | ".join(meta_bits))
+
+        for ii, it in enumerate(grp.get("items") or [], start=1):
+            q = it.get("query") or it.get("raw_text") or ""
+            pm = it.get("pack_ml")
+            qty = it.get("quantity")
+            ext_p = it.get("extracted_unit_price")
+            m = match_brand_strict(q, catalog_items, pack_ml=pm, limit=2)
+            qty_txt = f"× `{qty}`" if qty else "× `(Qty missing)`"
+            doc_p_txt = f" | Doc Rate: `₹{ext_p:g}`" if ext_p else ""
+            if m["status"] == "exact_match" and m["selected"]:
+                sel = m["selected"]
+                rsbcl_txt = f"✅ {_md(sel['display_name'])} (`{sel['pack_label']}` @ ₹{sel['mrp']:.0f})"
+            elif m["candidates"]:
+                top = m["candidates"][0]
+                rsbcl_txt = f"🔍 Match: {_md(top['display_name'])} (`{top['pack_label']}` @ ₹{top['mrp']:.0f})"
+            else:
+                rsbcl_txt = "⚠️ RSBCL list mein exact match nahi mila"
+            lines.append(f"  {ii}. *{_md(q)}* {f'({pm}ml) ' if pm else ''}{qty_txt}{doc_p_txt}\n      ↳ {rsbcl_txt}")
+
+        ch_bits = []
+        if float(grp.get("discount_percent") or 0) > 0:
+            ch_bits.append(f"Disc: {grp['discount_percent']:g}%")
+        elif float(grp.get("discount_inr") or 0) > 0:
+            ch_bits.append(f"Disc: ₹{grp['discount_inr']:g}")
+        if float(grp.get("transportation") or 0) > 0:
+            ch_bits.append(f"Transport: ₹{grp['transportation']:g}")
+        if float(grp.get("marketing_cost") or 0) > 0:
+            ch_bits.append(f"Marketing: ₹{grp['marketing_cost']:g}")
+        if ch_bits:
+            lines.append("   🧾 " + " | ".join(ch_bits))
+
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "Kya ye details sahi hain? Koi correction ho toh *voice ya text* mein bolein (e.g. `item 2 qty 15 aur client Taj Palace karo`), ya neeche *Confirm* dabayein:",
+    ])
+    return "\n".join(lines)
+
+
+def _send_extraction_confirmation(chat_id: int, user_id: int, sess: dict[str, Any], extracted: dict[str, Any]) -> None:
+    catalog = get_pricelist()
+    sess["extracted_pending"] = extracted
+    sess["state"] = "WAIT_DOC_EXTRACT_CONFIRM"
+    save_user_session(user_id, sess)
+    txt = _format_extraction_preview(extracted, catalog.get("items", []))
+    kb = {
+        "inline_keyboard": [
+            [{"text": "✅ Confirm & Proceed to Quotation(s)", "callback_data": "extract:confirm"}],
+            [{"text": "❌ Discard Upload", "callback_data": "extract:cancel"}],
+        ]
+    }
+    tg.send_message(chat_id, txt, reply_markup=kb)
+
+
+def _promote_extracted_to_batch(chat_id: int, user_id: int, user: dict[str, Any], sess: dict[str, Any]) -> None:
+    extracted = sess.get("extracted_pending") or {}
+    groups = extracted.get("groups") or []
+    if not groups:
+        sess["state"] = None
+        sess["extracted_pending"] = None
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, "⚠️ Extract mein koi quotation group nahi mila. Kripya dubara file bhejein ya `/new` likhein.")
+        return
+
+    catalog = get_pricelist()
+    tool_sess = DraftToolSession(sess, catalog.get("items", []))
+    quotations_payload = []
+    for i, grp in enumerate(groups):
+        quotations_payload.append({
+            "outlet_name": grp.get("outlet_name") or grp.get("billed_to") or f"Outlet {i+1}",
+            "billed_to": grp.get("billed_to") or grp.get("outlet_name") or "",
+            "event_name": grp.get("event_name") or "",
+            "event_venue": grp.get("event_venue") or "",
+            "event_date": grp.get("event_date") or "",
+            "discount_inr": grp.get("discount_inr") or 0,
+            "discount_percent": grp.get("discount_percent") or 0,
+            "transportation": grp.get("transportation") or 0,
+            "marketing_cost": grp.get("marketing_cost") or 0,
+            "items": [
+                {
+                    "query": it.get("query") or it.get("raw_text") or "",
+                    "pack_ml": it.get("pack_ml"),
+                    "quantity": it.get("quantity"),
+                }
+                for it in (grp.get("items") or [])
+            ],
+        })
+
+    tool_sess.execute("upsert_multiple_quotations", {"quotations": quotations_payload})
+    sess["extracted_pending"] = None
+    queue = ensure_batch_queue(sess)
+    if any(d.get("pending_matches") for d in queue):
+        save_user_session(user_id, sess)
+        _process_next_ambiguous_or_confirm(chat_id, user_id, sess, user=user)
+        return
+    if len(queue) > 1:
+        _send_batch_confirmation(chat_id, user_id, sess)
+        return
+    _prompt_next_missing_or_confirm(chat_id, user_id, sess, summary_prefix="✅ Extracted details added to quotation!")
+
+
+def _handle_extraction_reply(
+    chat_id: int,
+    user_id: int,
+    user: dict[str, Any],
+    sess: dict[str, Any],
+    reply_text: str,
+    is_voice: bool = False,
+) -> None:
+    txt = (reply_text or "").strip()
+    if _EXTRACT_APPROVE_RE.match(txt):
+        _promote_extracted_to_batch(chat_id, user_id, user, sess)
+        return
+    if txt.lower() in {"cancel", "discard", "chhodo", "hatao"}:
+        sess["extracted_pending"] = None
+        sess["state"] = None
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, "❌ Uploaded extraction discard kar diya gaya.")
+        return
+
+    extracted = sess.get("extracted_pending")
+    if not isinstance(extracted, dict):
+        sess["state"] = None
+        save_user_session(user_id, sess)
+        _run_agent_turn(chat_id, user_id, user, sess, text=txt)
+        return
+
+    try:
+        updated = apply_extraction_correction(extracted, txt)
+        if not updated.get("ok"):
+            tg.send_message(chat_id, f"⚠️ Correction apply nahi ho paya: `{updated.get('error')}`")
+            return
+        heard = f"🎤 *Suna:* _{_md(txt)}_\n" if is_voice else ""
+        tg.send_message(chat_id, f"{heard}✅ Correction update ho gaya — check karke Confirm karein:")
+        _send_extraction_confirmation(chat_id, user_id, sess, updated)
+    except Exception as exc:
+        tg.send_message(chat_id, f"⚠️ Correction update error: `{exc}`")
+
+
+def _handle_document_or_photo(msg: dict[str, Any]) -> None:
+    user = msg.get("from") or {}
+    user_id = user.get("id")
+    chat_id = (msg.get("chat") or {}).get("id")
+    if not chat_id:
+        return
+    if not is_authorized(user_id):
+        tg.send_message(chat_id, "Access Denied: Yeh private bot sirf authorized owner/staff ke liye hai.")
+        return
+
+    caption = (msg.get("caption") or "").strip()
+    file_id = ""
+    filename = "upload.jpg"
+    mime_type = "image/jpeg"
+    file_size = 0
+
+    if msg.get("photo"):
+        best_photo = msg["photo"][-1]
+        file_id = best_photo.get("file_id", "")
+        file_size = int(best_photo.get("file_size") or 0)
+        mime_type = "image/jpeg"
+        filename = "photo.jpg"
+    elif msg.get("document"):
+        doc = msg["document"]
+        file_id = doc.get("file_id", "")
+        filename = doc.get("file_name") or "document"
+        mime_type = doc.get("mime_type") or ""
+        file_size = int(doc.get("file_size") or 0)
+        ext_ok = filename.lower().endswith((".pdf", ".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".txt", ".jpg", ".jpeg", ".png", ".webp"))
+        mime_ok = mime_type.startswith(("image/", "text/")) or mime_type in {
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-excel",
+        }
+        if not (ext_ok or mime_ok):
+            tg.send_message(
+                chat_id,
+                "⚠️ Supported formats: *Photo / Handwritten image*, *PDF*, *Excel (.xlsx / .xls)*, *CSV*, ya *Text*.",
+            )
+            return
+
+    if not file_id:
+        return
+    if file_size > MAX_DOC_BYTES:
+        tg.send_message(chat_id, "⚠️ File 8 MB se badi hai. Chhoti file ya clear screenshot bhejein.")
+        return
+
+    tg.send_message(chat_id, "🔍 File read karke details extract ho rahi hain...", parse_mode="")
+    try:
+        raw_bytes, dl_path = tg.download_file_bytes(file_id)
+        if filename == "photo.jpg" and "." in dl_path:
+            ext = dl_path.rsplit(".", 1)[-1].lower()
+            if ext in {"png", "webp", "jpg", "jpeg"}:
+                filename = f"photo.{ext}"
+                mime_type = f"image/{'jpeg' if ext == 'jpg' else ext}"
+        if len(raw_bytes) > MAX_DOC_BYTES:
+            tg.send_message(chat_id, "⚠️ File 8 MB limit se zyada hai.")
+            return
+        extracted = extract_document_insights(
+            raw_bytes=raw_bytes,
+            mime_type=mime_type,
+            filename=filename,
+            caption=caption,
+        )
+    except Exception as exc:
+        tg.send_message(chat_id, f"❌ File extract karne mein error aaya: `{exc}`")
+        return
+
+    if not extracted.get("ok"):
+        tg.send_message(chat_id, f"⚠️ Extract error: `{extracted.get('error')}`")
+        return
+
+    sess = get_user_session(user_id) or {"state": None, "draft": _new_draft(), "history": []}
+    _send_extraction_confirmation(chat_id, user_id, sess, extracted)
+
+
 def _handle_voice(msg: dict[str, Any]) -> None:
     user = msg.get("from") or {}
     user_id = user.get("id")
@@ -782,10 +1246,26 @@ def _handle_voice(msg: dict[str, Any]) -> None:
         tg.send_message(chat_id, f"⚠️ Voice download failed: `{exc}`")
         return
 
+    if sess.get("state") == "WAIT_DOC_EXTRACT_CONFIRM":
+        try:
+            transcript, _ = transcribe_voice(audio_bytes, mime_type=mime_type)
+        except Exception as exc:
+            tg.send_message(chat_id, f"⚠️ Voice read error: `{exc}`")
+            return
+        if is_asr_noise(transcript):
+            tg.send_message(chat_id, "⚠️ Voice clear nahi sunai di. Correction bolein ya *Confirm* button dabayein.")
+            return
+        _handle_extraction_reply(chat_id, user_id, user, sess, transcript, is_voice=True)
+        return
+
     _run_agent_turn(chat_id, user_id, user, sess, audio_bytes=audio_bytes, mime_type=mime_type)
 
 
 def _handle_message(msg: dict[str, Any]) -> None:
+    if msg.get("photo") or msg.get("document"):
+        _handle_document_or_photo(msg)
+        return
+
     if msg.get("voice") or msg.get("audio"):
         _handle_voice(msg)
         return
@@ -812,7 +1292,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
             f"Loaded Catalog: `{catalog.get('total_items', 0)}` approved brands\n"
             f"Last Govt Sync: `{catalog.get('updated_at', 'N/A')}`\n"
             f"Google Sheet: {sheet_url}\n\n"
-            "*Voice / Text:* Seedha Hindi ya English mein *Voice Note* bhej kar quotation banayein!\n\n"
+            "*Voice / Photo / Excel / PDF:* Seedha Hindi/English mein *Voice Note* (1 ya multiple bars), *Photo / Handwritten list*, *PDF*, ya *Excel* bhej kar quotation banayein!\n\n"
             "*Commands:*\n"
             "• `/new` — Step-by-step Quotation / Invoice banayein\n"
             "• `/search <brand>` — Latest RSBCL MRP check karein\n"
@@ -930,14 +1410,20 @@ def _handle_message(msg: dict[str, Any]) -> None:
         )
         return
 
-    # Non-command text -> Tier-0 wizard if inside step-by-step flow, else Tool-Calling Agent
+    # Non-command text -> Handle active extraction confirmation, step-by-step wizard, or Tool-Calling Agent
     sess = get_user_session(user_id)
     state = sess.get("state")
-    if not state or state in {"CONFIRM", "COMPLETED"}:
+    if state == "WAIT_DOC_EXTRACT_CONFIRM":
+        _handle_extraction_reply(chat_id, user_id, user, sess, text, is_voice=False)
+        return
+
+    if not state or state in {"CONFIRM", "COMPLETED", "BATCH_CONFIRM"}:
         if "draft" not in sess:
             sess = {"state": state, "draft": _new_draft(), "history": []}
         if not (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()):
-            if not state or state == "COMPLETED":
+            if state == "BATCH_CONFIRM":
+                _send_batch_confirmation(chat_id, user_id, sess)
+            elif not state or state == "COMPLETED":
                 tg.send_message(chat_id, "Naya quotation banane ke liye `/new` likhein ya price check karne ke liye `/search <brand>`.")
             else:
                 _send_confirmation(chat_id, sess["draft"])
@@ -945,7 +1431,8 @@ def _handle_message(msg: dict[str, Any]) -> None:
         _run_agent_turn(chat_id, user_id, user, sess, text=text)
         return
 
-    draft = sess.setdefault("draft", _new_draft())
+    ensure_batch_queue(sess)
+    draft = sess["draft"]
 
     # Guard modal prompts: command/update sentences route to unified Agent instead of corrupting literal field
     if state in {"ASK_BILLED_TO", "ASK_EVENT_NAME", "ASK_EVENT_VENUE", "ASK_EVENT_DATE", "ASK_CHARGES"}:
@@ -955,6 +1442,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
 
     if state == "ASK_BILLED_TO":
         draft["billed_to"] = text
+        draft["outlet_name"] = text
         _prompt_next_missing_or_confirm(chat_id, user_id, sess, history_user_msg=text)
         return
 
@@ -1188,10 +1676,91 @@ def _handle_callback(cb: dict[str, Any]) -> None:
     sess = get_user_session(user_id)
     if not sess or "draft" not in sess:
         sess = {"state": "CONFIRM", "draft": _new_draft()}
+    ensure_batch_queue(sess)
     draft = sess["draft"]
+
+    if data == "extract:confirm":
+        _promote_extracted_to_batch(chat_id, user_id, user, sess)
+        return
+
+    if data == "extract:cancel":
+        sess["extracted_pending"] = None
+        sess["state"] = None
+        save_user_session(user_id, sess)
+        tg.edit_message_text(chat_id, msg_id, "❌ Uploaded extraction discard ho gaya.")
+        return
+
+    if data == "batch:generate_all":
+        _execute_batch_pdfs_and_sheet(chat_id, user_id, user, ensure_batch_queue(sess), msg_id=msg_id)
+        return
+
+    if data.startswith("batch:edit:"):
+        idx = int(data.split(":")[2])
+        q = ensure_batch_queue(sess)
+        if 0 <= idx < len(q):
+            sess["active_idx"] = idx
+            sess["draft"] = q[idx]
+            sess["state"] = "CONFIRM"
+            save_user_session(user_id, sess)
+            _send_confirmation(chat_id, q[idx])
+        return
+
+    if data.startswith("batch:only:"):
+        idx = int(data.split(":")[2])
+        q = ensure_batch_queue(sess)
+        if 0 <= idx < len(q):
+            _execute_pdf_and_sheet(chat_id, user_id, user, q[idx], msg_id=msg_id)
+        return
+
+    if data.startswith("invpick:"):
+        idx = int(data.split(":")[1])
+        cands = sess.get("invoice_candidates") or []
+        if 0 <= idx < len(cands):
+            chosen = cands[idx]
+            catalog = get_pricelist()
+            tool_sess = DraftToolSession(sess, catalog.get("items", []))
+            inv_draft = tool_sess._hydrate_saved_record_to_draft(chosen, target_doc_title="INVOICE", preserve_prices=True)
+            inv_draft["doc_no"] = make_invoice_no()
+            sess["batch_queue"] = [inv_draft]
+            sess["active_idx"] = 0
+            sess["draft"] = inv_draft
+            sess["invoice_candidates"] = None
+            sess["state"] = "CONFIRM"
+            save_user_session(user_id, sess)
+            _send_confirmation(chat_id, inv_draft)
+        return
 
     if sess.get("state") == "COMPLETED" and draft.get("doc_no") and not data.startswith("revise:") and not data.startswith("confirm:"):
         draft["_is_revision"] = True
+
+    if data == "revise:to_invoice":
+        if str(draft.get("doc_title") or "QUOTATION").upper() == "QUOTATION" and (draft.get("doc_no") or draft.get("source_qtn_no")):
+            draft["source_qtn_no"] = draft.get("source_qtn_no") or draft.get("doc_no")
+            draft["doc_title"] = "INVOICE"
+            draft["doc_no"] = make_invoice_no()
+            draft.pop("_is_revision", None)
+            catalog = get_pricelist()
+            draft["mrp_diffs"] = compute_mrp_diffs(draft.get("items") or [], catalog.get("items", []))
+            sess["state"] = "CONFIRM"
+            save_user_session(user_id, sess)
+            _send_confirmation(chat_id, draft)
+        else:
+            tg.send_message(chat_id, "⚠️ Pehle Quotation generate karein, phir Invoice mein convert karein.")
+        return
+
+    if data == "revise:refresh_mrp":
+        catalog = get_pricelist()
+        cat_items = catalog.get("items", [])
+        for it in draft.get("items") or []:
+            m = match_brand_strict(str(it.get("display_name") or ""), cat_items, pack_ml=int(it.get("pack_size") or 0) or None, limit=1)
+            live = m.get("selected") or (m["candidates"][0] if m.get("candidates") else None)
+            if live:
+                it["mrp"] = float(live["mrp"])
+        draft["mrp_diffs"] = []
+        _recalc_percent_discount(draft)
+        save_user_session(user_id, sess)
+        _send_confirmation(chat_id, draft, message_id=msg_id)
+        return
 
     if data == "revise:restore":
         prev = sess.get("prev_draft")
@@ -1423,7 +1992,17 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         return
 
     if data.startswith("edit:toggle_title:"):
-        draft["doc_title"] = data.split(":")[2]
+        new_t = data.split(":")[2].upper()
+        if new_t == "INVOICE":
+            if not (draft.get("doc_no") or draft.get("source_qtn_no")):
+                tg.send_message(chat_id, "⚠️ Pehle Quotation generate karein, uske baad Invoice mein convert hoga.")
+                return
+            draft["source_qtn_no"] = draft.get("source_qtn_no") or draft.get("doc_no")
+            draft["doc_no"] = make_invoice_no()
+            draft.pop("_is_revision", None)
+        elif new_t == "QUOTATION" and draft.get("source_qtn_no"):
+            draft["doc_no"] = draft["source_qtn_no"]
+        draft["doc_title"] = new_t
         save_user_session(user_id, sess)
         _send_confirmation(chat_id, draft, message_id=msg_id)
         return

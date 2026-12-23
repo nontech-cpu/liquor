@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 SEED_PRICELIST_PATH = BASE_DIR / "data" / "pricelist.json"
@@ -94,16 +97,62 @@ def set_str(key: str, value: str) -> None:
     _redis_cmd("SET", key, value)
 
 
-def next_doc_no(doc_title: str = "QUOTATION") -> str:
-    prefix = "QTN" if str(doc_title).upper() == "QUOTATION" else "INV"
-    year = datetime.now().year
-    key = f"rsbcl:counter:{prefix}-{year}"
+def _clean_company_slug(billed_to: str, max_len: int = 32) -> str:
+    raw = (billed_to or "").strip()
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_")
+    if not slug:
+        slug = "Client"
+    return slug[:max_len].strip("_") or "Client"
+
+
+def make_quotation_no(billed_to: str) -> str:
+    """
+    Formats Quotation No as `QTN.<Company_Name>`.
+    If the same company already has a distinct quotation in Redis, appends `-2`, `-3`, ...
+    so older and newer (e.g. 7-day later) quotations remain distinct in records.
+    """
+    slug = _clean_company_slug(billed_to)
+    base = f"QTN.{slug}"
+    existing = get_json("rsbcl:recent_orders")
+    orders: list[dict[str, Any]] = list(existing) if isinstance(existing, list) else []
+    taken = {
+        str(o.get("doc_no") or "").split("-R")[0].lower()
+        for o in orders
+        if str(o.get("doc_title") or "").upper() == "QUOTATION"
+    }
+    if base.lower() not in taken:
+        return base
+    n = 2
+    while f"{base}-{n}".lower() in taken:
+        n += 1
+    return f"{base}-{n}"
+
+
+def make_invoice_no(now: datetime | None = None) -> str:
+    """Formats Invoice No as `INV_<UNIQ_ID>_YY/MM/DD` (e.g. `INV_001_26/12/23`)."""
+    key = "rsbcl:counter:INV_UNIQ"
     if not _upstash_configured():
         nxt = int(_MEM_STORE.get(key, 0)) + 1
         _MEM_STORE[key] = nxt
-        return f"{prefix}-{year}-{nxt:03d}"
-    nxt = int(_redis_cmd("INCR", key))
-    return f"{prefix}-{year}-{nxt:03d}"
+    else:
+        nxt = int(_redis_cmd("INCR", key))
+    dt = now or datetime.now(IST)
+    return f"INV_{nxt:03d}_{dt.strftime('%y/%m/%d')}"
+
+
+def safe_pdf_filename(doc_no: str, billed_to: str = "") -> str:
+    """Converts `/` -> `-` for OS/Telegram safe `.pdf` attachment filenames."""
+    clean_doc = re.sub(r'[<>:"/\\|?*]+', "-", str(doc_no or "DOC")).strip(" .-_") or "DOC"
+    if clean_doc.upper().startswith("QTN."):
+        return f"{clean_doc}.pdf"
+    safe_client = re.sub(r"[^A-Za-z0-9_-]+", "_", str(billed_to or "Client")).strip("_")[:24]
+    return f"{clean_doc}_{safe_client}.pdf" if safe_client else f"{clean_doc}.pdf"
+
+
+def next_doc_no(doc_title: str = "QUOTATION", billed_to: str = "") -> str:
+    if str(doc_title).upper() == "QUOTATION":
+        return make_quotation_no(billed_to)
+    return make_invoice_no()
 
 
 def get_pricelist() -> dict[str, Any]:
@@ -127,6 +176,11 @@ def get_user_session(user_id: int) -> dict[str, Any]:
 
 
 def save_user_session(user_id: int, session_data: dict[str, Any]) -> None:
+    if isinstance(session_data.get("batch_queue"), list) and isinstance(session_data.get("draft"), dict):
+        q = session_data["batch_queue"]
+        idx = int(session_data.get("active_idx") or 0)
+        if 0 <= idx < len(q):
+            q[idx] = session_data["draft"]
     set_json(f"bot:session:{user_id}", session_data, ttl_sec=86400)
 
 
@@ -152,16 +206,22 @@ def claim_update_id(update_id: int | str | None) -> bool:
 
 
 def save_recent_order(draft: dict[str, Any]) -> None:
-    """Stores last 30 finalized orders in Redis so any client's bill can be loaded later."""
+    """Stores last 100 finalized orders (90 days) in Redis so any client's quotations/invoices can be loaded later."""
     billed_to = str(draft.get("billed_to") or "").strip()
     doc_no = str(draft.get("doc_no") or "").strip()
+    doc_title = str(draft.get("doc_title") or "QUOTATION").upper()
     if not billed_to or not draft.get("items"):
         return
 
+    source_qtn = str(draft.get("source_qtn_no") or "").strip()
     entry = {
-        "doc_title": str(draft.get("doc_title") or "QUOTATION"),
+        "doc_title": doc_title,
         "doc_no": doc_no,
         "billed_to": billed_to,
+        "outlet_name": str(draft.get("outlet_name") or ""),
+        "source_qtn_no": source_qtn,
+        "status": str(draft.get("status") or ("INVOICED" if doc_title == "INVOICE" else "QUOTED")),
+        "invoiced_doc_no": str(draft.get("invoiced_doc_no") or ""),
         "event_name": str(draft.get("event_name") or ""),
         "event_venue": str(draft.get("event_venue") or ""),
         "event_date": str(draft.get("event_date") or ""),
@@ -170,49 +230,81 @@ def save_recent_order(draft: dict[str, Any]) -> None:
         "discount_percent": float(draft.get("discount_percent") or 0),
         "transportation": float(draft.get("transportation") or 0),
         "marketing_cost": float(draft.get("marketing_cost") or 0),
-        "saved_at": datetime.now().isoformat(),
+        "saved_at": datetime.now(IST).isoformat(),
     }
 
     existing = get_json("rsbcl:recent_orders")
     orders: list[dict[str, Any]] = list(existing) if isinstance(existing, list) else []
-    base_doc = doc_no.split("-R")[0] if doc_no else ""
+    base_doc = doc_no.split("-R")[0].lower() if doc_no else ""
     orders = [
         o for o in orders
-        if (not base_doc or str(o.get("doc_no") or "").split("-R")[0] != base_doc)
+        if not (
+            base_doc
+            and str(o.get("doc_title") or "QUOTATION").upper() == doc_title
+            and str(o.get("doc_no") or "").split("-R")[0].lower() == base_doc
+        )
     ]
+
+    # Mark originating Quotation as INVOICED when its Invoice is finalized
+    if doc_title == "INVOICE" and source_qtn:
+        src_base = source_qtn.split("-R")[0].lower()
+        for o in orders:
+            if (
+                str(o.get("doc_title") or "").upper() == "QUOTATION"
+                and str(o.get("doc_no") or "").split("-R")[0].lower() == src_base
+            ):
+                o["status"] = "INVOICED"
+                o["invoiced_doc_no"] = doc_no
+
     orders.insert(0, entry)
-    set_json("rsbcl:recent_orders", orders[:30], ttl_sec=2592000)
+    set_json("rsbcl:recent_orders", orders[:100], ttl_sec=7776000)
 
 
-def find_recent_order(query: str) -> dict[str, Any] | None:
-    """Looks up newest saved quotation/invoice matching client name or doc number (exact match first)."""
+def find_orders_for_company(
+    query: str,
+    doc_title: str | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """
+    Returns matching saved quotations/invoices ordered by match quality then recency.
+    Optionally filters by `doc_title` ('QUOTATION' or 'INVOICE').
+    """
     q = " ".join((query or "").lower().split())
     if not q:
-        return None
+        return []
     orders = get_json("rsbcl:recent_orders")
     if not isinstance(orders, list):
-        return None
+        return []
 
-    # Pass 1: Exact client name or exact doc number match
+    target_title = doc_title.upper() if doc_title else None
+    q_clean = re.sub(r"[^a-z0-9\s]+", " ", q).strip()
+    q_toks = [
+        t for t in q_clean.split()
+        if len(t) >= 2 and t not in {"mr", "mrs", "ms", "shri", "dr", "ltd", "pvt", "private", "limited"}
+    ]
+
+    exact_hits: list[dict[str, Any]] = []
+    sub_hits: list[dict[str, Any]] = []
+    tok_hits: list[dict[str, Any]] = []
+
     for o in orders:
+        if target_title and str(o.get("doc_title") or "QUOTATION").upper() != target_title:
+            continue
         client = " ".join(str(o.get("billed_to") or "").lower().split())
+        client_clean = re.sub(r"[^a-z0-9\s]+", " ", client).strip()
         doc_no = str(o.get("doc_no") or "").lower()
-        if q == client or q == doc_no:
-            return o
+        if q == client or q == doc_no or (q_clean and q_clean == client_clean):
+            exact_hits.append(o)
+        elif len(q) >= 3 and (q in client or client in q or (q_clean and q_clean in client_clean)):
+            sub_hits.append(o)
+        elif q_toks and all(t in client_clean for t in q_toks):
+            tok_hits.append(o)
 
-    # Pass 2: Substring match
-    if len(q) >= 3:
-        for o in orders:
-            client = " ".join(str(o.get("billed_to") or "").lower().split())
-            if q in client or client in q:
-                return o
+    combined = exact_hits + sub_hits + tok_hits
+    return combined[:limit]
 
-    # Pass 3: Token overlap fallback (e.g. 'Rakesh' matching 'Mr. Rakesh Kumar')
-    q_toks = [t for t in q.replace(".", " ").split() if len(t) >= 3 and t not in {"mr", "mrs", "ms", "shri", "dr"}]
-    if not q_toks:
-        return None
-    for o in orders:
-        client = " ".join(str(o.get("billed_to") or "").lower().replace(".", " ").split())
-        if all(t in client for t in q_toks):
-            return o
-    return None
+
+def find_recent_order(query: str, doc_title: str | None = None) -> dict[str, Any] | None:
+    """Looks up newest saved quotation/invoice matching client name or doc number."""
+    hits = find_orders_for_company(query, doc_title=doc_title, limit=1)
+    return hits[0] if hits else None

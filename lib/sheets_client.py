@@ -55,7 +55,7 @@ def _ensure_local_workbook() -> tuple[openpyxl.Workbook, bool]:
         "Timestamp", "Doc Type", "Quotation / Invoice No", "Billed To",
         "Event Name", "Event Venue", "Event Date", "Products Ordered",
         "Total Qty", "Gross Amount", "Discount", "Transportation",
-        "Marketing Cost", "Net Total", "Created By",
+        "Marketing Cost", "Net Total", "Created By", "Ref Quotation No", "Status",
     ]
     ws_sum.append(sum_headers)
     _style_header(ws_sum, len(sum_headers))
@@ -96,61 +96,81 @@ def ensure_local_sheet_bytes() -> tuple[bytes, bool]:
 
 
 def _append_local_order(order: dict[str, Any]) -> dict[str, Any]:
+    return _append_local_orders([order])
+
+
+def _append_local_orders(orders: list[dict[str, Any]]) -> dict[str, Any]:
     wb, created = _ensure_local_workbook()
     ts = datetime.now(IST).strftime("%d-%b-%Y %H:%M:%S")
     ws_sum = wb["Orders_Summary"]
     ws_items = wb["Order_Items"]
 
-    items = order.get("items", [])
-    products_summary = "\n".join(
-        f"{i + 1}. {it['display_name']} ({it['pack_label']}) x {it['quantity']} @ ₹{it['mrp']}"
-        for i, it in enumerate(items)
-    )
-    total_qty = sum(int(it.get("quantity", 0)) for it in items)
+    # Ensure columns 16 & 17 headers exist on pre-existing workbooks
+    if ws_sum.max_column < 17:
+        ws_sum.cell(1, 16, "Ref Quotation No")
+        ws_sum.cell(1, 17, "Status")
 
-    ws_sum.append([
-        ts,
-        order.get("doc_title", "QUOTATION"),
-        order.get("doc_no", ""),
-        order.get("billed_to", ""),
-        order.get("event_name", ""),
-        order.get("event_venue", ""),
-        order.get("event_date", ""),
-        products_summary,
-        total_qty,
-        float(order.get("gross_amount", 0)),
-        float(order.get("discount", 0)),
-        float(order.get("transportation", 0)),
-        float(order.get("marketing_cost", 0)),
-        float(order.get("total_amount", 0)),
-        order.get("created_by", ""),
-    ])
-    r = ws_sum.max_row
-    ws_sum.cell(r, 8).alignment = Alignment(wrap_text=True)
-    for col in range(10, 15):
-        ws_sum.cell(r, col).number_format = "₹#,##0.00"
+    for order in orders:
+        items = order.get("items", [])
+        products_summary = "\n".join(
+            f"{i + 1}. {it['display_name']} ({it['pack_label']}) x {it['quantity']} @ ₹{it['mrp']}"
+            for i, it in enumerate(items)
+        )
+        total_qty = sum(int(it.get("quantity", 0)) for it in items)
+        doc_title = str(order.get("doc_title", "QUOTATION")).upper()
+        src_qtn = str(order.get("source_qtn_no", "") or "")
+        status = str(order.get("status") or ("INVOICED" if doc_title == "INVOICE" else "QUOTED"))
 
-    for idx, it in enumerate(items, start=1):
-        qty = int(it.get("quantity", 0))
-        rate = float(it.get("mrp", 0))
-        ws_items.append([
+        ws_sum.append([
             ts,
+            doc_title,
             order.get("doc_no", ""),
             order.get("billed_to", ""),
+            order.get("event_name", ""),
+            order.get("event_venue", ""),
             order.get("event_date", ""),
-            idx,
-            it.get("display_name", ""),
-            it.get("pack_label", ""),
-            qty,
-            rate,
-            qty * rate,
+            products_summary,
+            total_qty,
+            float(order.get("gross_amount", 0)),
+            float(order.get("discount", 0)),
+            float(order.get("transportation", 0)),
+            float(order.get("marketing_cost", 0)),
+            float(order.get("total_amount", 0)),
+            order.get("created_by", ""),
+            src_qtn,
+            status,
         ])
-        ir = ws_items.max_row
-        ws_items.cell(ir, 9).number_format = "₹#,##0.00"
-        ws_items.cell(ir, 10).number_format = "₹#,##0.00"
+        r = ws_sum.max_row
+        ws_sum.cell(r, 8).alignment = Alignment(wrap_text=True)
+        for col in range(10, 15):
+            ws_sum.cell(r, col).number_format = "₹#,##0.00"
+
+        if doc_title == "INVOICE" and src_qtn:
+            for prev_r in range(2, r):
+                if str(ws_sum.cell(prev_r, 3).value or "") == src_qtn and str(ws_sum.cell(prev_r, 2).value or "").upper() == "QUOTATION":
+                    ws_sum.cell(prev_r, 17, f"INVOICED ({order.get('doc_no', '')})")
+
+        for idx, it in enumerate(items, start=1):
+            qty = int(it.get("quantity", 0))
+            rate = float(it.get("mrp", 0))
+            ws_items.append([
+                ts,
+                order.get("doc_no", ""),
+                order.get("billed_to", ""),
+                order.get("event_date", ""),
+                idx,
+                it.get("display_name", ""),
+                it.get("pack_label", ""),
+                qty,
+                rate,
+                qty * rate,
+            ])
+            ir = ws_items.max_row
+            ws_items.cell(ir, 9).number_format = "₹#,##0.00"
+            ws_items.cell(ir, 10).number_format = "₹#,##0.00"
 
     wb.save(LOCAL_SHEET_PATH)
-    return {"ok": True, "local_path": str(LOCAL_SHEET_PATH), "created_now": created}
+    return {"ok": True, "local_path": str(LOCAL_SHEET_PATH), "created_now": created, "count": len(orders)}
 
 
 def ensure_sheet_created() -> dict[str, Any]:
@@ -164,10 +184,11 @@ def get_cached_sheet_url() -> str | None:
     return get_str("rsbcl:sheet_url")
 
 
-def log_order_to_sheet(draft: dict[str, Any], created_by: str) -> dict[str, Any]:
+def _build_order_payload(draft: dict[str, Any], created_by: str) -> dict[str, Any]:
     totals = compute_totals(draft)
-    order_payload = {
-        "doc_title": draft.get("doc_title", "QUOTATION"),
+    doc_title = str(draft.get("doc_title") or "QUOTATION").upper()
+    return {
+        "doc_title": doc_title,
         "doc_no": draft.get("doc_no", ""),
         "billed_to": draft.get("billed_to", ""),
         "event_name": draft.get("event_name", ""),
@@ -180,73 +201,115 @@ def log_order_to_sheet(draft: dict[str, Any], created_by: str) -> dict[str, Any]
         "marketing_cost": totals["marketing"],
         "total_amount": totals["total"],
         "created_by": created_by,
+        "source_qtn_no": draft.get("source_qtn_no", ""),
+        "status": draft.get("status") or ("INVOICED" if doc_title == "INVOICE" else "QUOTED"),
     }
+
+
+def log_order_to_sheet(draft: dict[str, Any], created_by: str) -> dict[str, Any]:
+    order_payload = _build_order_payload(draft, created_by)
     if not sheets_configured():
         return _append_local_order(order_payload)
     return _post_bridge({"action": "append_order", "order": order_payload})
 
 
-def lookup_order_from_sheet(client_query: str) -> dict[str, Any] | None:
+def log_batch_orders_to_sheet(drafts: list[dict[str, Any]], created_by: str) -> dict[str, Any]:
+    """Logs 1..N multi-outlet orders to Google Sheets in a single bridge HTTP call."""
+    payloads = [_build_order_payload(d, created_by) for d in drafts]
+    if not payloads:
+        return {"ok": True, "count": 0}
+    if not sheets_configured():
+        return _append_local_orders(payloads)
+    return _post_bridge({"action": "batch_append_orders", "orders": payloads})
+
+
+def lookup_orders_from_sheet(
+    client_query: str,
+    doc_title: str | None = None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
     """
-    Fetches the latest matching order for `client_query` from Google Sheets (or local Excel preview).
-    Returns normalized order dict or None if unavailable / not found.
+    Fetches up to `limit` matching orders (newest first) for `client_query` from Google Sheets
+    (or local Excel preview), optionally filtered by `doc_title` ('QUOTATION' / 'INVOICE').
     """
     q = " ".join((client_query or "").strip().lower().split())
     if not q:
-        return None
+        return []
+    want_title = doc_title.upper() if doc_title else None
 
     if not sheets_configured():
         if not LOCAL_SHEET_PATH.exists():
-            return None
+            return []
         try:
             wb = openpyxl.load_workbook(LOCAL_SHEET_PATH, data_only=True)
             ws_sum = wb["Orders_Summary"]
             ws_items = wb["Order_Items"]
-            matched_row = None
+            all_items = list(ws_items.iter_rows(min_row=2, values_only=True))
+            matched_rows = []
             for row in list(ws_sum.iter_rows(min_row=2, values_only=True))[::-1]:
+                r_title = str(row[1] or "QUOTATION").upper().strip()
+                if want_title and r_title != want_title:
+                    continue
                 client = " ".join(str(row[3] or "").lower().split())
                 doc_no = str(row[2] or "").lower()
                 if q in client or client in q or q == doc_no:
-                    matched_row = row
-                    break
-            if not matched_row:
-                return None
-            doc_no_val = str(matched_row[2] or "")
-            items = []
-            for ir in ws_items.iter_rows(min_row=2, values_only=True):
-                if str(ir[1] or "") == doc_no_val:
-                    pack_lbl = str(ir[6] or "")
-                    pack_sz = int("".join(ch for ch in pack_lbl if ch.isdigit()) or 0)
-                    items.append({
-                        "display_name": str(ir[5] or ""),
-                        "pack_label": pack_lbl,
-                        "pack_size": pack_sz,
-                        "quantity": int(ir[7] or 1),
-                        "mrp": float(ir[8] or 0.0),
-                    })
-            return {
-                "doc_title": str(matched_row[1] or "QUOTATION"),
-                "doc_no": doc_no_val,
-                "billed_to": str(matched_row[3] or ""),
-                "event_name": str(matched_row[4] or ""),
-                "event_venue": str(matched_row[5] or ""),
-                "event_date": str(matched_row[6] or ""),
-                "discount": float(matched_row[10] or 0.0),
-                "discount_percent": 0.0,
-                "transportation": float(matched_row[11] or 0.0),
-                "marketing_cost": float(matched_row[12] or 0.0),
-                "items": items,
-            }
+                    matched_rows.append(row)
+                    if len(matched_rows) >= limit:
+                        break
+            out: list[dict[str, Any]] = []
+            for mr in matched_rows:
+                doc_no_val = str(mr[2] or "")
+                items = []
+                for ir in all_items:
+                    if str(ir[1] or "") == doc_no_val:
+                        pack_lbl = str(ir[6] or "")
+                        pack_sz = int("".join(ch for ch in pack_lbl if ch.isdigit()) or 0)
+                        items.append({
+                            "display_name": str(ir[5] or ""),
+                            "pack_label": pack_lbl,
+                            "pack_size": pack_sz,
+                            "quantity": int(ir[7] or 1),
+                            "mrp": float(ir[8] or 0.0),
+                        })
+                out.append({
+                    "saved_at": str(mr[0] or ""),
+                    "doc_title": str(mr[1] or "QUOTATION"),
+                    "doc_no": doc_no_val,
+                    "billed_to": str(mr[3] or ""),
+                    "event_name": str(mr[4] or ""),
+                    "event_venue": str(mr[5] or ""),
+                    "event_date": str(mr[6] or ""),
+                    "discount": float(mr[10] or 0.0),
+                    "discount_percent": 0.0,
+                    "transportation": float(mr[11] or 0.0),
+                    "marketing_cost": float(mr[12] or 0.0),
+                    "source_qtn_no": str(mr[15] if len(mr) > 15 and mr[15] else ""),
+                    "status": str(mr[16] if len(mr) > 16 and mr[16] else ""),
+                    "items": items,
+                })
+            return out
         except Exception:
-            return None
+            return []
 
     try:
-        res = _post_bridge({"action": "find_order", "query": client_query})
-        if res.get("ok") and res.get("found") and isinstance(res.get("order"), dict):
-            return res["order"]
+        payload: dict[str, Any] = {"action": "find_orders", "query": client_query, "limit": limit}
+        if want_title:
+            payload["doc_title"] = want_title
+        res = _post_bridge(payload)
+        if res.get("ok") and res.get("found"):
+            if isinstance(res.get("orders"), list):
+                return res["orders"]
+            if isinstance(res.get("order"), dict):
+                return [res["order"]]
     except Exception:
-        return None
-    return None
+        return []
+    return []
+
+
+def lookup_order_from_sheet(client_query: str, doc_title: str | None = None) -> dict[str, Any] | None:
+    """Fetches newest matching order for `client_query` from Google Sheets (or local Excel preview)."""
+    hits = lookup_orders_from_sheet(client_query, doc_title=doc_title, limit=1)
+    return hits[0] if hits else None
 
 
 def sync_pricelist_to_sheet(items: list[dict[str, Any]]) -> dict[str, Any]:

@@ -167,7 +167,7 @@ def run_tests():
                 "data": "confirm:generate",
             }
         })
-        assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN-")
+        assert len(sent_docs) == 1 and sent_docs[0][1].startswith("QTN.")
         assert len(sheet_calls) == 1 and sheet_calls[0][0]["billed_to"] == "Anheuser Busch InBev India Limited"
         assert "Google Sheet auto-created" in sent_docs[0][3]
     # 6. Verify Tool-Calling AI Agent (Gemini STT + Function Calling -> Groq Fallback, Noise Gate & Revisions)
@@ -498,6 +498,237 @@ def run_tests():
     r2 = client.get("/api/webhook")
     assert r2.status_code == 200 and r2.get_json()["ok"] is True
     print("[PASS] Flask app.py root & /api/webhook routes verified!")
+
+    # 8. Universal Multimodal Extractor (.xlsx + Photo) + Owner Confirmation & Correction Loop
+    import io
+    import openpyxl
+    from datetime import datetime
+    from lib.storage import IST, clear_user_session as _clr
+
+    _clr(1001)
+    wb_test = openpyxl.Workbook()
+    ws1 = wb_test.active
+    ws1.title = "2 Brothers"
+    ws1.append(["Brand", "Pack", "Qty", "Rate"])
+    ws1.append(["Budweiser Premium International Beer", "330ML", 24, 150])
+    ws2 = wb_test.create_sheet("VIP Lounge")
+    ws2.append(["Brand", "Pack", "Qty", "Rate"])
+    ws2.append(["Corona Extra Super Premium Beer", "330ML", 12, 235])
+    xlsx_buf = io.BytesIO()
+    wb_test.save(xlsx_buf)
+    parsed_tbl = ai_mod.parse_tabular_document_text(xlsx_buf.getvalue(), filename="bars.xlsx")
+    assert "### SHEET: 2 Brothers" in parsed_tbl and "VIP Lounge" in parsed_tbl
+
+    sample_extracted = {
+        "ok": True,
+        "provider": "gemini_vision",
+        "doc_type_detected": "handwritten_slip",
+        "insights_summary": "Handwritten order slip for Taj Hotel (20 bottles).",
+        "warnings": ["Handwriting for quantity looked like 20 or 24"],
+        "groups": [{
+            "billed_to": "Taj Hotel",
+            "outlet_name": "Taj Hotel",
+            "event_name": "Reception",
+            "event_venue": "Jaipur",
+            "event_date": "25-Dec-2026",
+            "discount_inr": 0,
+            "discount_percent": 0,
+            "transportation": 0,
+            "marketing_cost": 0,
+            "items": [{
+                "raw_text": "Lions Pride 750ml x 20 @ 820",
+                "query": "Lions Pride Fine Blended Whisky Edition Gold",
+                "pack_ml": 750,
+                "quantity": 20,
+                "extracted_unit_price": 820,
+            }],
+        }],
+    }
+    corrected_extracted = {
+        **sample_extracted,
+        "warnings": [],
+        "groups": [{
+            **sample_extracted["groups"][0],
+            "billed_to": "Taj Rambagh Palace",
+            "items": [{**sample_extracted["groups"][0]["items"][0], "quantity": 24}],
+        }],
+    }
+
+    sent_msgs.clear()
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "answer_callback_query", fake_answer_cb), \
+         patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"\xff\xd8\xff\xe0FAKEJPG", "photos/slip.jpg")), \
+         patch("lib.webhook_handler.extract_document_insights", return_value=sample_extracted), \
+         patch("lib.webhook_handler.apply_extraction_correction", return_value=corrected_extracted):
+        webhook_mod.process_telegram_update({
+            "message": {
+                "from": {"id": 1001, "first_name": "Owner"},
+                "chat": {"id": 1001},
+                "photo": [{"file_id": "ph_big", "file_size": 12000}],
+                "caption": "handwritten slip check karo",
+            }
+        })
+        assert get_user_session(1001)["state"] == "WAIT_DOC_EXTRACT_CONFIRM"
+        assert "UPLOADED DOCUMENT INSIGHTS" in sent_msgs[-1][1]
+        assert "Handwriting for quantity" in sent_msgs[-1][1]
+
+        # Owner corrects qty to 24 and client to Taj Rambagh Palace -> stays in confirmation gate!
+        webhook_mod.process_telegram_update({
+            "message": {"from": {"id": 1001, "first_name": "Owner"}, "chat": {"id": 1001}, "text": "qty 24 aur client Taj Rambagh Palace karo"}
+        })
+        assert get_user_session(1001)["state"] == "WAIT_DOC_EXTRACT_CONFIRM"
+        assert get_user_session(1001)["extracted_pending"]["groups"][0]["items"][0]["quantity"] == 24
+
+        # Owner clicks Confirm -> promotes cleanly to quotation draft!
+        webhook_mod.process_telegram_update({
+            "callback_query": {"id": "cb_ext_ok", "from": {"id": 1001, "first_name": "Owner"}, "message": {"chat": {"id": 1001}, "message_id": 101}, "data": "extract:confirm"}
+        })
+        s_ext = get_user_session(1001)
+        assert s_ext["state"] == "CONFIRM"
+        assert s_ext["draft"]["billed_to"] == "Taj Rambagh Palace"
+        assert s_ext["draft"]["items"][0]["quantity"] == 24
+    print("[PASS] Universal multimodal extractor (.xlsx + Photo) & mandatory Owner confirmation/correction verified!")
+
+    # 9. Unlimited Multi-Outlet Batching in Single Voice/Text (3 bars -> per-bar edit -> batch PDFs + single sheet call)
+    _clr(1001)
+    sent_msgs.clear()
+    sent_docs.clear()
+    batch_sheet_calls = []
+
+    def fake_log_batch(drafts, created_by):
+        batch_sheet_calls.append((drafts, created_by))
+        return {"ok": True, "count": len(drafts), "sheet_url": "https://docs.google.com/spreadsheets/d/TEST123"}
+
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "edit_message_text", fake_edit_msg), \
+         patch.object(webhook_mod.tg, "answer_callback_query", fake_answer_cb), \
+         patch.object(webhook_mod.tg, "send_document", fake_send_doc), \
+         patch("lib.webhook_handler.log_batch_orders_to_sheet", fake_log_batch), \
+         patch.object(webhook_mod.tg, "download_file_bytes", return_value=(b"OggS_fake", "voice.ogg")):
+
+        def fake_multi_bar_agent(api_key, ctx_json, user_text, tool_executor):
+            tool_executor("upsert_multiple_quotations", {
+                "parent_company": "Taj Hotel",
+                "shared_event_venue": "Jaipur",
+                "shared_event_date": "31-Dec-2026",
+                "quotations": [
+                    {
+                        "outlet_name": "2 Brothers",
+                        "discount_inr": 2000,
+                        "items": [{"query": "Budweiser Premium International Beer", "pack_ml": 330, "quantity": 100}],
+                    },
+                    {
+                        "outlet_name": "VIP Lounge",
+                        "discount_inr": 1000,
+                        "items": [{"query": "Corona Extra Super Premium Beer", "pack_ml": 330, "quantity": 50}],
+                    },
+                    {
+                        "outlet_name": "Pool Bar",
+                        "items": [{"query": "Lions Pride Fine Blended Whisky Edition Gold", "pack_ml": 750, "quantity": 10}],
+                    },
+                ],
+            })
+            return {"ok": True, "provider": "gemini", "tools": ["upsert_multiple_quotations"], "reply": ""}
+
+        with patch.object(ai_mod, "_transcribe_gemini_audio", return_value="Taj Hotel Jaipur 31 Dec 2 Brothers VIP Lounge Pool Bar"), \
+             patch.object(ai_mod, "_run_gemini_agent", fake_multi_bar_agent):
+            webhook_mod.process_telegram_update({"message": {"from": {"id": 1001}, "chat": {"id": 1001}, "voice": {"file_id": "v_batch", "duration": 25, "file_size": 25000}}})
+            s_b = get_user_session(1001)
+            assert s_b["state"] == "BATCH_CONFIRM" and len(s_b["batch_queue"]) == 3
+            assert "MULTI-OUTLET BATCH SUMMARY (3 Quotations)" in sent_msgs[-1][1]
+            assert "2 Brothers" in sent_msgs[-1][1] and "VIP Lounge" in sent_msgs[-1][1] and "Pool Bar" in sent_msgs[-1][1]
+
+        # Targeted edit ONLY on VIP Lounge!
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("set_charges", {"target_outlet": "VIP Lounge", "discount_inr": 2500}), {"ok": True, "provider": "gemini", "tools": ["set_charges"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update(msg_u("VIP Lounge mein discount 2500 karo"))
+            s_b2 = get_user_session(1001)
+            assert s_b2["batch_queue"][0]["discount"] == 2000.0
+            assert s_b2["batch_queue"][1]["discount"] == 2500.0
+
+        # Generate ALL 3 PDFs + single batch sheet log!
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("generate_pdf_and_update_sheet", {"scope": "all"}), {"ok": True, "provider": "gemini", "tools": ["generate_pdf_and_update_sheet"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update(msg_u("teeno quotation PDF generate karo"))
+            assert len(sent_docs) == 3
+            assert sent_docs[0][1].startswith("QTN.2_Brothers")
+            assert sent_docs[1][1].startswith("QTN.VIP_Lounge")
+            assert sent_docs[2][1].startswith("QTN.Pool_Bar")
+            assert len(batch_sheet_calls) == 1 and len(batch_sheet_calls[0][0]) == 3
+    print("[PASS] Multi-outlet 3-bar batch quotations, targeted edit & single-call batch PDF+Sheet verified!")
+
+    # 10. Strict Quotation-First, QTN.<Company> / INV_UNIQ_ID_YY/MM/DD Formats & 7-Day Invoice Conversion
+    _clr(1001)
+    # 10a. Fresh unquoted client CANNOT directly switch to INVOICE
+    ts_qf = webhook_mod.DraftToolSession({"state": "CONFIRM", "draft": {**webhook_mod.new_empty_draft(), "billed_to": "BrandNewClient", "items": [{**lions_hits[0], "quantity": 5}]}}, catalog["items"])
+    res_q1 = ts_qf.execute("update_quotation_info", {"doc_title": "INVOICE"})
+    assert res_q1["ok"] is False and res_q1["quotation_first_enforced"] is True
+
+    # 10b. Save Day-1 Quotation for "Fairmont Jaipur", add 40 intervening orders (past old 30 cap!),
+    #      plus simulate 7-day later RSBCL price change -> convert "Fairmont Jaipur" to INVOICE!
+    from lib.storage import save_recent_order as _save_ord, get_json as _get_json
+    day1_item = {**lions_hits[0], "quantity": 10}
+    orig_mrp = float(day1_item["mrp"])
+    _save_ord({
+        "doc_title": "QUOTATION",
+        "doc_no": "QTN.Fairmont_Jaipur",
+        "billed_to": "Fairmont Jaipur",
+        "event_name": "Gala Night",
+        "event_venue": "Jaipur",
+        "event_date": "16-Dec-2026",
+        "items": [day1_item],
+        "discount": 1000.0,
+        "status": "QUOTED",
+    })
+    for filler_i in range(40):
+        _save_ord({
+            "doc_title": "QUOTATION",
+            "doc_no": f"QTN.Other_Client_{filler_i}",
+            "billed_to": f"Other Client {filler_i}",
+            "event_date": "19-Dec-2026",
+            "items": [{**lions_hits[0], "quantity": 2}],
+            "discount": 0.0,
+        })
+
+    # Simulate 7-day RSBCL MRP update on Lions Pride in live catalog (+₹50)
+    modified_catalog_items = [dict(it) for it in catalog["items"]]
+    for it in modified_catalog_items:
+        if it["display_name"] == day1_item["display_name"] and it["pack_size"] == day1_item["pack_size"]:
+            it["mrp"] = orig_mrp + 50.0
+
+    sent_msgs.clear()
+    sent_docs.clear()
+    sheet_calls.clear()
+    _clr(1001)
+    with patch.object(webhook_mod.tg, "send_message", fake_send_msg), \
+         patch.object(webhook_mod.tg, "edit_message_text", fake_edit_msg), \
+         patch.object(webhook_mod.tg, "answer_callback_query", fake_answer_cb), \
+         patch.object(webhook_mod.tg, "send_document", fake_send_doc), \
+         patch("lib.webhook_handler.log_order_to_sheet", fake_log_sheet), \
+         patch("lib.webhook_handler.get_pricelist", return_value={"items": modified_catalog_items, "total_items": len(modified_catalog_items)}):
+
+        # Owner asks after 7 days: "Fairmont Jaipur ka invoice banao"
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: (ex("convert_company_to_invoice", {"client_name": "Fairmont Jaipur"}), {"ok": True, "provider": "gemini", "tools": ["convert_company_to_invoice"], "reply": ""})[-1]):
+            webhook_mod.process_telegram_update(msg_u("Fairmont Jaipur ka invoice banao"))
+            s_inv = get_user_session(1001)
+            inv_d = s_inv["draft"]
+            today_yy = datetime.now(IST).strftime("%y/%m/%d")
+            assert inv_d["doc_title"] == "INVOICE"
+            assert inv_d["source_qtn_no"] == "QTN.Fairmont_Jaipur"
+            assert inv_d["doc_no"].startswith("INV_") and inv_d["doc_no"].endswith(today_yy), inv_d["doc_no"]
+            assert inv_d["items"][0]["mrp"] == orig_mrp, "Agreed 7-day-old QTN rate must be preserved by default!"
+            assert len(inv_d["mrp_diffs"]) == 1, "MRP diff warning missing!"
+            assert "RSBCL MRP quotation ke baad badla hai" in sent_msgs[-1][1]
+
+        # Generate Invoice PDF -> check safe filename & source Quotation status marked INVOICED!
+        webhook_mod.process_telegram_update({
+            "callback_query": {"id": "cb_inv_gen", "from": {"id": 1001}, "message": {"chat": {"id": 1001}, "message_id": 201}, "data": "confirm:generate"}
+        })
+        assert len(sent_docs) == 1
+        assert sent_docs[0][1].startswith("INV_") and sent_docs[0][1].endswith("_Fairmont_Jaipur.pdf"), sent_docs[0][1]
+        assert sheet_calls[0][0]["source_qtn_no"] == "QTN.Fairmont_Jaipur"
+        recent_all = _get_json("rsbcl:recent_orders") or []
+        qtn_row = [r for r in recent_all if r.get("doc_no") == "QTN.Fairmont_Jaipur"][0]
+        assert qtn_row["status"] == "INVOICED"
+    print("[PASS] Strict Quotation-First, QTN.<Company>, INV_<ID>_YY/MM/DD & 7-day Invoice Conversion verified!")
 
 
 if __name__ == "__main__":
